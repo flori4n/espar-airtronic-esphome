@@ -46,6 +46,16 @@ Config options (see CONFIG_SCHEMA below):
                       sensor takes over while that is unavailable or stale).
   max_run_time      — HEAT / FAN_ONLY are switched off after this time (default
                       120min; 0min = no limit). The heater has no limit of its own.
+  auto_standby      — false (default): transmit all the time (CAN standby only by
+                      hand). true: listen only while idle; on HEAT / FAN_ONLY, wake
+                      the bus and check for another controller (EasyStart Pro)
+                      first, take control only if none answers, hand over as soon as
+                      one talks, back to listening 30 s after OFF once the heater is
+                      idle. HA control must also be enabled with set_control_enabled()
+                      (off at boot, switched off by itself whenever another
+                      controller is seen). Status in control_status ("Disabled" /
+                      "Disabled - remote seen" / "Listening" / "Checking" /
+                      "In control").
 """
 
 import esphome.codegen as cg
@@ -103,6 +113,9 @@ CONF_FLAG_0X20                  = "flag_0x20"
 CONF_HEATER_CONNECTED           = "heater_connected"
 CONF_FAULT_TEXT                 = "fault_text"
 CONF_DIAGNOSTICS                = "diagnostics"
+CONF_AUTO_STANDBY               = "auto_standby"
+CONF_CONTROL_STATUS             = "control_status"
+CONF_IN_STANDBY                 = "in_standby"
 
 # ── Removed options ───────────────────────────────────────────────────────
 # The component no longer switches the heater on and off (#9): the heater gets the
@@ -223,6 +236,11 @@ DIAGNOSTICS_SCHEMA = cv.Schema(
         cv.Optional(CONF_UPDATE_INTERVAL, default="10s"): cv.All(
             cv.positive_time_period_milliseconds, cv.Range(min=cv.TimePeriod(seconds=2))
         ),
+        # Also read while in CAN standby (another controller, e.g. an EasyStart Pro,
+        # is in charge). Read-only requests on 0x7A0, sent only while the heater's
+        # frames keep coming (never wakes a sleeping bus); paused while another
+        # tester is talking.
+        cv.Optional(CONF_IN_STANDBY, default=False): cv.boolean,
         **{cv.Optional(k): schema for k, (schema, _) in DIAG_SENSORS.items()},
         **{cv.Optional(k): schema for k, (schema, _) in DIAG_BINARY_SENSORS.items()},
         **{cv.Optional(k): schema for k, (schema, _) in DIAG_TEXT_SENSORS.items()},
@@ -273,6 +291,9 @@ CONFIG_SCHEMA = (
             # keep the bus alive until the reboot, so it stores no P000307/P000440.
             # Needs an ota: block (without one it does nothing). Issue #27.
             cv.Optional(CONF_OTA_SAFE_STOP, default=True): cv.boolean,
+            # Listen while idle, check for another controller before taking control.
+            cv.Optional(CONF_AUTO_STANDBY, default=False): cv.boolean,
+            cv.Optional(CONF_CONTROL_STATUS):   text_sensor.text_sensor_schema(),
             **{cv.Optional(k): cv.invalid(f"{k}: {_REMOVED}") for k in REMOVED_OPTIONS},
             # Optional entity outputs
             cv.Optional(CONF_HEATER_STATE):     text_sensor.text_sensor_schema(),
@@ -304,6 +325,10 @@ async def to_code(config):
     cg.add(var.set_init_0x62_byte(config[CONF_INIT_0X62_BYTE]))
     cg.add(var.set_auto_clear_idle_lock(config[CONF_AUTO_CLEAR_IDLE_LOCK]))
     cg.add(var.set_ota_safe_stop(config[CONF_OTA_SAFE_STOP]))
+    cg.add(var.set_auto_standby(config[CONF_AUTO_STANDBY]))
+    if CONF_CONTROL_STATUS in config:
+        sens = await text_sensor.new_text_sensor(config[CONF_CONTROL_STATUS])
+        cg.add(var.set_control_status_sensor(sens))
     if config[CONF_OTA_SAFE_STOP]:
         ota.request_ota_state_listeners()  # compiled in only when an ota: block exists
 
@@ -335,6 +360,7 @@ async def to_code(config):
         diag = config[CONF_DIAGNOSTICS]
         cg.add(var.set_diagnostics_enabled(True))
         cg.add(var.set_diagnostics_interval(diag[CONF_UPDATE_INTERVAL]))
+        cg.add(var.set_diagnostics_in_standby(diag[CONF_IN_STANDBY]))
         for key, (_, setter) in DIAG_SENSORS.items():
             if key in diag:
                 sens = await sensor.new_sensor(diag[key])

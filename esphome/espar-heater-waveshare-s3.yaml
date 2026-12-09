@@ -127,6 +127,25 @@ switch:
     turn_off_action:
       - lambda: id(espar).set_tx_standby(false);
 
+# Run time, like the EasyStart Pro's duration: HEAT or FAN ONLY is switched off
+# after this many minutes. 0 = no limit (the Pro's "infinite"). Set from HA or
+# the web page; survives a reboot. The heater has no run-time limit of its own.
+number:
+  - platform: template
+    name: "Espar Run Time"
+    id: max_run_time
+    icon: mdi:timer-outline
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 720
+    step: 1
+    initial_value: 120
+    unit_of_measurement: min
+    mode: box
+    on_value:
+      - lambda: id(espar).set_max_run_time_minutes(x);
+
 web_server:
   port: 80
 

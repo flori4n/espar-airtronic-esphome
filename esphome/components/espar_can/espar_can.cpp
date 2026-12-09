@@ -32,7 +32,7 @@ void EsparCanComponent::setup() {
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(can_tx_pin_, can_rx_pin_, TWAI_MODE_NORMAL);
   // The default RX queue (5 frames) overflows on an EasyStart Pro init burst
   // (18 frames ~4 ms apart): "CAN RX queue full" seen on a D2 24 V.
-  g.rx_queue_len = 32;
+  g.rx_queue_len = 64;
   twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
@@ -69,6 +69,7 @@ void EsparCanComponent::setup() {
   this->target_temperature = 21.0f;  // 21°C / 70°F default
   this->current_temperature = NAN;
   this->publish_state();
+  if (auto_standby_) publish_control_status_(control_enabled_ ? "Listening" : "Disabled");
 
   ESP_LOGCONFIG(TAG, "Espar CAN controller ready.  Waiting for heater heartbeat...");
 }
@@ -90,6 +91,48 @@ void EsparCanComponent::loop() {
   // that lets (now - heater_last_seen_) underflow (uint32) and spuriously trip
   // the heartbeat timeout — the cause of connect/disconnect flapping.
   uint32_t now = millis();
+
+  // ── Wake heartbeat (0x60E), also in CAN standby ──────────────────────
+  if (wake_hb_on_ && (now - wake_hb_since_) > WAKE_HB_MAX_MS) {
+    wake_hb_on_ = false;
+    ESP_LOGI(TAG, "Wake heartbeat switched off after %lu s", (unsigned long) (WAKE_HB_MAX_MS / 1000));
+  }
+  const bool announcing = auto_announce_ && (int32_t) (announce_until_ - now) > 0;
+  if ((wake_hb_on_ || pro_check_active_ || announcing || cand_on_) && (now - t_wake_hb_last_) >= INTERVAL_HEARTBEAT_MS) {
+    send_wake_heartbeat_();
+    t_wake_hb_last_ = now;
+  }
+  if (node_scan_on_) handle_node_scan_(now);
+  if (cand_on_) handle_cand_test_(now);
+  if (force_test_ && (now - force_test_since_) > FORCE_TEST_MAX_MS) {
+    ESP_LOGW(TAG, "Forced FAN test: %lu s elapsed — ending it", (unsigned long) (FORCE_TEST_MAX_MS / 1000));
+    set_force_fan_test(false);
+  }
+  if (unit2_test_ && force_test_ && (now - unit2_since_) > UNIT2_TEST_MAX_MS) {
+    ESP_LOGW(TAG, "Unit-2 FAN test: %lu s elapsed — ending it", (unsigned long) (UNIT2_TEST_MAX_MS / 1000));
+    set_unit2_fan_test(false);
+  }
+  if (unit2_test_ && !force_test_ && (tx_standby_ || (now - unit2_end_) > 3000)) {
+    // Off sent for up to 3 s as node 0x0E, then back to listening (never 0x60D)
+    set_tx_standby(true);
+    twai_clear_transmit_queue();
+    unit2_test_ = false;
+    ESP_LOGW(TAG, "Unit-2 FAN test: back to listening");
+  }
+  if (nm_unit2_ && !clone_test_ && !force_test_ && (tx_standby_ || (now - nm_unit2_end_) > 3000)) {
+    set_tx_standby(true);           // never fall back to the 0x60D heartbeat
+    twai_clear_transmit_queue();
+    nm_unit2_ = false;
+    set_clone_same_id(false);
+    ESP_LOGW(TAG, "Unit-2 clone test: back to listening");
+  }
+  if (clone_test_ && (now - clone_since_) > CLONE_TEST_MAX_MS) {
+    ESP_LOGW(TAG, "Clone test: %lu s elapsed — ending it", (unsigned long) (CLONE_TEST_MAX_MS / 1000));
+    set_clone_test(false);
+  }
+
+  // ── Auto standby: check before taking control, back to standby when idle ─
+  if (auto_standby_) handle_auto_standby_(now);
 
   // ── Init burst retry until heater acks ──────────────────────────────
   if (!heater_connected_ && (now - t_init_last_) >= INIT_RESEND_MS) {
@@ -133,6 +176,7 @@ void EsparCanComponent::loop() {
   check_cabin_temperature_(now);
 
   // ── UDS diagnostics (only with a `diagnostics:` block) ───────────────
+  if (did_scan_on_) handle_did_scan_(now);
   handle_diagnostics_(now);
 
   // ── Heartbeat timeout: heater went offline ────────────────────────────
@@ -140,7 +184,8 @@ void EsparCanComponent::loop() {
     heater_connected_ = false;
     ESP_LOGW(TAG, "Heater heartbeat lost — waiting for reconnect");
     if (connected_sensor_) connected_sensor_->publish_state(false);
-    publish_fault_("Heartbeat lost");
+    // In CAN standby the bus simply goes to sleep when the Pro does: not a fault
+    if (!tx_standby_) publish_fault_("Heartbeat lost");
   }
 
   // ── Behavioral: stuck in STARTUP too long → failed start ─────────────
@@ -194,6 +239,17 @@ void EsparCanComponent::control(const climate::ClimateCall &call) {
     ESP_LOGW(TAG, "Ignoring climate control — heater is locked out");
     return;
   }
+  if (force_test_ || clone_test_) {
+    // During a test only OFF is taken, and it ends the test(s).
+    if (call.get_mode().has_value() && *call.get_mode() == climate::CLIMATE_MODE_OFF) {
+      set_force_fan_test(false);
+      set_clone_test(false);
+    } else {
+      ESP_LOGW(TAG, "Test running — only OFF is accepted");
+      this->publish_state();
+    }
+    return;
+  }
 
   bool changed = false;
 
@@ -214,6 +270,25 @@ void EsparCanComponent::control(const climate::ClimateCall &call) {
   }
 
   if (changed) {
+    if (auto_standby_ && !control_enabled_ && this->mode != climate::CLIMATE_MODE_OFF) {
+      ESP_LOGW(TAG, "HA control is disabled — request refused, nothing sent");
+      this->mode = climate::CLIMATE_MODE_OFF;
+      this->publish_state();
+      return;
+    }
+    if (auto_standby_ && tx_standby_) {
+      // Not in control yet: first make sure no other controller is on the bus
+      // (handle_auto_standby_()), the command follows once that is clear.
+      if (this->mode != climate::CLIMATE_MODE_OFF && !pro_check_active_) {
+        pro_check_active_ = true;
+        pro_check_start_  = millis();
+        t_wake_hb_last_   = pro_check_start_ - INTERVAL_HEARTBEAT_MS;  // first wake frame now
+        ESP_LOGI(TAG, "HA control requested — checking for another controller first");
+        publish_control_status_("Checking");
+      }
+      this->publish_state();
+      return;
+    }
     apply_climate_mode_();
     this->publish_state();
   }
@@ -360,6 +435,24 @@ void EsparCanComponent::handle_rx_() {
         msg.data[0], msg.data[1], msg.data[2], msg.data[3],
         msg.data[4], msg.data[5], msg.data[6], msg.data[7]);
 
+      frame_callback_.call(msg.identifier, msg.extd != 0, msg.data,
+                           msg.rtr ? 0 : (msg.data_length_code > 8 ? 8 : msg.data_length_code));
+
+      if (cand_on_) cand_check_rx_(msg);
+      // Roll call by the Pro (power-up or regroup): answer as unit 0x0E while it lasts
+      if (auto_announce_ && msg.identifier == 0x60D && msg.data_length_code >= 3 &&
+          ((msg.data[1] & 0x01) || !(msg.data[2] & 0x01))) {
+        if ((int32_t) (announce_until_ - millis()) <= 0)
+          ESP_LOGI(TAG, "Pro roll call (0x60D %02X %02X) — answering as unit 0E", msg.data[1], msg.data[2]);
+        announce_until_ = millis() + 3000;
+      }
+      // Node scan safety: the heater answering as heater 2 (NM 0x626, status 0x2CE–0x2D0)
+      // means a scanned number moved it. Stop at once, before the Pro reports "No heater".
+      if (node_scan_on_ && (msg.identifier == 0x626 || (msg.identifier >= 0x2CE && msg.identifier <= 0x2D0))) {
+        ESP_LOGW(TAG, "Node scan: heater answers as heater 2 (0x%03lX) — scan stopped", (unsigned long) msg.identifier);
+        set_node_scan(false);
+      }
+
       switch (msg.identifier) {
         case 0x2C4:
           if (!msg.rtr && msg.data_length_code >= 6) {
@@ -380,6 +473,12 @@ void EsparCanComponent::handle_rx_() {
           break;
 
         case 0x60D:
+          if (unit2_test_ && force_test_ && msg.data_length_code >= 3 && !(msg.data[2] & 0x01)) {
+            ESP_LOGW(TAG, "Unit-2 FAN test: the Pro is restarting (0x60D %02X %02X %02X) — test stopped",
+                     msg.data[0], msg.data[1], msg.data[2]);
+            set_unit2_fan_test(false);
+          }
+          [[fallthrough]];
         case 0x54:
         case 0x55:
         case 0x56:
@@ -407,11 +506,28 @@ void EsparCanComponent::handle_rx_() {
 
         case DIAG_RESPONSE_ID:
           // Diagnostic answer (ours, or another tester's while the WeAct is quiet)
+          if (did_scan_on_) { if (!msg.rtr && msg.data_length_code >= 2) handle_did_scan_frame_(msg); break; }
           if (diag_active_() && !msg.rtr && msg.data_length_code >= 2) handle_diag_frame_(msg);
           break;
 
         case DIAG_REQUEST_ID:
-          // Another tester's diagnostic request (EasyScan, an EasyStart Pro's workshop menu)
+          // An ISO-TP flow control (30 xx xx) from another node is not a request: an
+          // EasyStart Pro sends one whenever the heater starts a multi-frame answer,
+          // also to OUR requests (seen 2026-12-06). Ignore it, or every long answer
+          // would pause our own diagnostics for DIAG_OTHER_TESTER_MS.
+          if (msg.data_length_code >= 1 && (msg.data[0] & 0xF0) == 0x30) break;
+          // Another tester's diagnostic request (EasyScan, an EasyStart Pro's workshop
+          // menu; our own frames are not received back). Give way: drop our pending
+          // request so its answer is not taken for ours, and stay quiet for a while.
+          if (!other_tester_seen_)
+            ESP_LOGI(TAG, "Another tester on 0x%03lX — diagnostics paused", (unsigned long) DIAG_REQUEST_ID);
+          other_tester_seen_ = true;
+          t_other_tester_    = millis();
+          if (did_scan_on_) { ESP_LOGW("didscan", "another tester is talking — scan stopped"); set_did_scan(false); }
+          if (diag_waiting_) {
+            diag_waiting_ = false;
+            t_diag_done_  = t_other_tester_;
+          }
           break;
 
         default:
@@ -603,7 +719,7 @@ void EsparCanComponent::parse_0x2C4_(const twai_message_t &msg) {
 void EsparCanComponent::note_heater_alive_() {
   // Update timestamp FIRST so the timeout check in loop() never sees a stale value
   // even if publish_state() callbacks re-enter loop logic synchronously.
-  heater_last_seen_ = millis();
+  { uint32_t t = millis(); if ((t - heater_last_seen_) > DIAG_BUS_AWAKE_MS) bus_awake_since_ = t; heater_last_seen_ = t; }
   if (!heater_connected_) {
     heater_connected_   = true;
     failed_start_count_ = 0;   // fresh connection resets failure counter
@@ -640,9 +756,13 @@ void EsparCanComponent::on_unexpected_id_(const twai_message_t &msg) {
 // The heater answers standard UDS requests in every state (idle, fan, heating,
 // cooldown). One sweep reads each identifier a configured entity needs, one
 // request at a time. Sweeps run every diagnostics update_interval while the
-// heater is active and once a minute while it idles. Nothing is sent in CAN
-// standby or while the heater is not connected. Nothing is written, reset or
-// cleared. Identifiers and scalings: docs/uds-diagnostics.md.
+// heater is active and once a minute while it idles. Nothing is sent while the
+// heater is not connected. In CAN standby nothing is sent either, unless
+// diagnostics in_standby is set: then the requests (on 0x7A0, an ID no controller
+// uses) go out only while the heater's frames keep coming, so they never wake a
+// sleeping bus. After another tester's request (EasyScan, a Pro's workshop menu)
+// the component stays quiet for a while. Nothing is written, reset or cleared.
+// Identifiers and scalings: docs/uds-diagnostics.md.
 
 // Whether this item should be requested in the current sweep.
 bool EsparCanComponent::diag_wanted_(uint8_t item, uint32_t now) const {
@@ -679,7 +799,12 @@ bool EsparCanComponent::diag_wanted_(uint8_t item, uint32_t now) const {
 void EsparCanComponent::handle_diagnostics_(uint32_t now) {
   if (!diag_active_()) return;
 
-  if (tx_standby_ || !heater_connected_) {
+  if (other_tester_seen_ && (now - t_other_tester_) >= DIAG_OTHER_TESTER_MS) {
+    other_tester_seen_ = false;
+    ESP_LOGI(TAG, "Other tester gone — diagnostics resume");
+  }
+
+  if (!diag_may_send_(now)) {
     // Nothing to ask; start with a full sweep once the heater is back
     diag_waiting_              = false;
     diag_sweep_active_         = false;
@@ -720,13 +845,45 @@ void EsparCanComponent::handle_diagnostics_(uint32_t now) {
   diag_send_request_(diag_sweep_pos_++);
 }
 
+// Whether diagnostic requests may go out now.
+bool EsparCanComponent::diag_may_send_(uint32_t now) const {
+  if (!heater_connected_) return false;
+  if (node_scan_on_ || cand_on_ || clone_test_ || force_test_ || did_scan_on_) return false;  // never talk to the heater during a test
+  if (other_tester_seen_ && (now - t_other_tester_) < DIAG_OTHER_TESTER_MS) return false;
+  if (!tx_standby_) return true;
+  // Standby: another controller (or nobody) is in charge. Only ask while the bus is
+  // awake — a request on a sleeping bus would wake the heater and the controller.
+  if (!diag_in_standby_ || (now - heater_last_seen_) >= DIAG_BUS_AWAKE_MS) return false;
+  // A Pro that wakes the bus for its error menu asks within the same second, and the
+  // heater serves one tester at a time: our sweep right after a wake-up made the Pro
+  // show "CAN communication error" (2026-12-06). So wait after a wake-up, and only
+  // read when we woke the bus ourselves or the heater is running.
+  if ((now - bus_awake_since_) < DIAG_WAKE_SETTLE_MS) return false;
+  return wake_hb_on_ || heater_active_();
+}
+
+// Diagnostic frames on 0x7A0. In CAN standby send_frame_() is muted, so with
+// in_standby they are sent here directly (only 0x7A0, never a controller ID).
+void EsparCanComponent::send_diag_frame_(const uint8_t *d) {
+  if (!tx_standby_) {
+    send_frame_(DIAG_REQUEST_ID, d, 8);
+    return;
+  }
+  if (!diag_in_standby_) return;
+  twai_message_t msg = {};
+  msg.identifier       = DIAG_REQUEST_ID;
+  msg.data_length_code = 8;
+  for (int i = 0; i < 8; i++) msg.data[i] = d[i];
+  twai_transmit(&msg, pdMS_TO_TICKS(5));
+}
+
 // ISO-TP single frame: [03][22][DID hi][DID lo]  or  [03][19][02][08], padded with AA
 void EsparCanComponent::diag_send_request_(uint8_t item) {
   uint16_t did = DIAG_DIDS[item];
   uint8_t  sid = (item == DIAG_FAULT_MEMORY) ? UDS_READ_DTC : UDS_READ_DATA;
   const uint8_t d[8] = {0x03, sid, static_cast<uint8_t>(did >> 8), static_cast<uint8_t>(did & 0xFF),
                         DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD};
-  send_frame_(DIAG_REQUEST_ID, d, 8);
+  send_diag_frame_(d);
   diag_pending_   = item;
   diag_waiting_   = true;
   diag_expected_  = 0;
@@ -762,7 +919,7 @@ void EsparCanComponent::handle_diag_frame_(const twai_message_t &msg) {
       diag_next_seq_ = 1;
       // Flow control: send all remaining frames, 20 ms apart
       const uint8_t fc[8] = {0x30, 0x00, 0x14, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD};
-      send_frame_(DIAG_REQUEST_ID, fc, 8);
+      send_diag_frame_(fc);
       break;
     }
 
@@ -1078,6 +1235,7 @@ void EsparCanComponent::set_init_0x62_byte(uint8_t v) {
 // Init burst — sent at startup and repeated every 150ms until heater responds.
 // Sequence and payloads confirmed from Phase 1B RE capture.
 void EsparCanComponent::send_init_burst_() {
+  if (unit2_test_) return;       // unit-2 test: the Pro's settings stay the Pro's
   static const uint8_t d5C[] = {0x1E,0x00,0x1E,0x00,0x00,0x00,0x00,0x00};
   static const uint8_t d5D[] = {0x00,0x00,0x00,0x00,0x00,0x00,0xFE,0xFF};
   static const uint8_t d5E[] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
@@ -1087,7 +1245,11 @@ void EsparCanComponent::send_init_burst_() {
   // sends it when a setting changes. D2 stays 01: the room value always comes from
   // the control unit, also when it is the heater's own intake sensor handed back —
   // "no value" (FE FF) with D2 = 00 made the heater regulate on 0 °C.
-  const uint8_t d63[] = {0x32, 0x01, 0x01, settings_change_ctr_, 0x00, 0x00, 0x00, 0x00};
+  // D3: 01 on every burst of ours; the OEM unit sends 00 while its room value is
+  // still unknown (FE FF in 0x54) and 01 once it has one. 00 here is a test only.
+  const uint8_t d63[] = {clone_0x63_d1_(), 0x01, static_cast<uint8_t>(d63_d3_zero_ ? 0x00 : 0x01),
+                         settings_change_ctr_, 0x00, 0x00, 0x00, 0x00};
+  if (d63_d3_zero_) ESP_LOGW(TAG, "Init burst: 0x63 D3 = 00 (test)");
   static const uint8_t d64[] = {0x3C,0x00,0x05,0x00,0xC8,0x00,0xFF,0x03};
   static const uint8_t d66[] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
   static const uint8_t d67[] = {0xBE,0x3E,0x27,0x00,0x01,0x1E,0x00,0x00};
@@ -1116,7 +1278,23 @@ void EsparCanComponent::send_init_burst_() {
 
 // Controller alive heartbeat — sent every 100ms
 void EsparCanComponent::send_heartbeat_() {
-  const uint8_t d[] = {0x0D,0x10,ctrl_id_[0],ctrl_id_[1],ctrl_id_[2],0x20,0x70,0x00};
+  if (unit2_test_ || nm_unit2_) { // unit-2 tests: we are node 0x0E, never 0x60D
+    if (!tx_standby_) send_wake_heartbeat_();
+    return;
+  }
+  uint8_t d2 = 0x10, d3 = ctrl_id_[0];
+  if (pro1_test_ && clone_test_) {
+    d3 |= 0x01;                                   // "running", like an awake Pro (45 / 83)
+    if (rollcall_on_) {
+      if ((int32_t) (rollcall_until_ - millis()) > 0) d2 = 0x11;   // roll call
+      else {
+        rollcall_on_ = false;
+        settings_dirty_ = true;                   // settings again at the end, like the Pro
+        ESP_LOGW(TAG, "Pro n°1 test: roll call END");
+      }
+    }
+  }
+  const uint8_t d[] = {0x0D,d2,d3,ctrl_id_[1],ctrl_id_[2],0x20,0x70,0x00};
   send_frame_(0x60D, d, 8);
 }
 
@@ -1294,6 +1472,7 @@ void EsparCanComponent::publish_room_temperature_() {
 // Room temperature the control unit reports in 0x54 D5/D6 and 0x65 D1/D2, (°C + 50) × 10:
 // current_temperature_sensor, or the heater's own sensor.
 uint16_t EsparCanComponent::room_word_() const {
+  if (clone_test_ && pro_room_valid_) return pro_room_word_;   // same bytes as the real Pro
   float t = room_from_controller_() ? ext_temp_c_ : own_room_temperature_();
   // Without any reading, report the setpoint itself: no heat demand rather than 0 °C
   if (std::isnan(t)) t = std::isnan(this->target_temperature) ? 21.0f : this->target_temperature;
@@ -1348,9 +1527,46 @@ void EsparCanComponent::note_foreign_controller_(const twai_message_t &msg) {
   if (msg.identifier == 0x60D) {
     foreign_ctrl_id_[0] = msg.data[2] & 0xFE; foreign_ctrl_id_[1] = msg.data[3]; foreign_ctrl_id_[2] = msg.data[4];
   }
+  // Its room value (0x54 D5–D6), for the clone test
+  if (msg.identifier == 0x54 && msg.data_length_code >= 6) {
+    pro_room_word_  = static_cast<uint16_t>(msg.data[4] | (msg.data[5] << 8));
+    pro_room_valid_ = true;
+  }
+  // Clone test: when the Pro powers up it asks every node to show itself (0x60D D2 bit 0,
+  // NM Repeat Message Request). Answer once with our init burst, like a second unit would.
+  if (clone_test_ && !clone_reannounced_ && msg.identifier == 0x60D && (msg.data[1] & 0x01)) {
+    clone_reannounced_ = true;
+    settings_dirty_ = true;
+    ESP_LOGW(TAG, "Clone test: Pro asks nodes to show themselves (0x60D %02X %02X) — sending our init burst again",
+             msg.data[0], msg.data[1]);
+  }
+  if (pro1_test_ && clone_test_ && !pro1_seen_other_ && msg.identifier == 0x60D && msg.data_length_code >= 5 &&
+      ((msg.data[2] & 0xFE) != (ctrl_id_[0] & 0xFE) || msg.data[3] != ctrl_id_[1] || msg.data[4] != ctrl_id_[2])) {
+    pro1_seen_other_ = true;
+    ESP_LOGW(TAG, "Pro n°1 test: other Pro arrived (0x60D %02X %02X %02X %02X %02X) — roll call 30 s + our settings",
+             msg.data[0], msg.data[1], msg.data[2], msg.data[3], msg.data[4]);
+    start_roll_call(30000);
+  }
   if (foreign_ctrl_present_) return;
   foreign_ctrl_present_ = true;
-  if (tx_standby_) {
+  if (force_test_ || clone_test_) {
+    ESP_LOGW(TAG, "%s test: other controller on bus (first frame 0x%03lX; 0x60D ID %02X %02X %02X if seen) — ignored, test goes on",
+             clone_test_ ? "Clone" : "Forced FAN",
+             (unsigned long) msg.identifier, foreign_ctrl_id_[0], foreign_ctrl_id_[1], foreign_ctrl_id_[2]);
+    return;
+  }
+  if (auto_standby_) {
+    // A Pro is on the bus: it is in charge. Go quiet at once (if transmitting, it
+    // sends its own command, usually Off → normal cooldown) and stop trying.
+    if (control_enabled_ || !tx_standby_ || pro_check_active_) {
+      ESP_LOGW(TAG, "Other controller on bus (first frame 0x%03lX; 0x60D ID %02X %02X %02X if seen) — HA control disabled%s",
+               (unsigned long) msg.identifier, foreign_ctrl_id_[0], foreign_ctrl_id_[1], foreign_ctrl_id_[2],
+               tx_standby_ ? "" : ", handing over");
+      disable_control_("Disabled - remote seen");
+    } else {
+      ESP_LOGI(TAG, "Other controller on bus (first frame 0x%03lX) — listening only", (unsigned long) msg.identifier);
+    }
+  } else if (tx_standby_) {
     ESP_LOGI(TAG, "Other controller on bus (first frame 0x%03lX; 0x60D ID %02X %02X %02X if seen) — WeAct in CAN standby", (unsigned long) msg.identifier,
              foreign_ctrl_id_[0], foreign_ctrl_id_[1], foreign_ctrl_id_[2]);
   } else {
@@ -1361,9 +1577,641 @@ void EsparCanComponent::note_foreign_controller_(const twai_message_t &msg) {
   }
 }
 
+// ── Auto standby ─────────────────────────────────────────────────────────
+void EsparCanComponent::handle_auto_standby_(uint32_t now) {
+  if (pro_check_active_) {
+    if (this->mode == climate::CLIMATE_MODE_OFF) {          // cancelled meanwhile
+      pro_check_active_ = false;
+      publish_control_status_(control_enabled_ ? "Listening" : "Disabled");
+      return;
+    }
+    if (foreign_ctrl_present_) {                             // a Pro answered (or was already talking)
+      pro_check_active_ = false;
+      ESP_LOGW(TAG, "Another controller is on the bus (0x60D ID %02X %02X %02X) — HA control refused and disabled",
+               foreign_ctrl_id_[0], foreign_ctrl_id_[1], foreign_ctrl_id_[2]);
+      disable_control_("Disabled - remote seen");
+      return;
+    }
+    if ((now - pro_check_start_) < PRO_CHECK_MS) return;
+    pro_check_active_ = false;
+    ESP_LOGI(TAG, "No other controller answered — taking control");
+    set_tx_standby(false);
+    apply_climate_mode_();
+    auto_idle_since_ = now;
+    publish_control_status_("In control");
+    return;
+  }
+  if (tx_standby_) return;
+  if (clone_test_) { auto_idle_since_ = now; return; }   // the clone stays awake
+  bool busy = this->mode != climate::CLIMATE_MODE_OFF || cmd_heating_ || cmd_fan_ ||
+              idle_lock_phase_ != 0 || diag_waiting_ || (heater_connected_ && heater_active_());
+  if (busy) {
+    auto_idle_since_ = now;
+    return;
+  }
+  if ((now - auto_idle_since_) < AUTO_STANDBY_IDLE_MS) return;
+  ESP_LOGI(TAG, "Heater idle, nothing commanded — back to CAN standby (the bus can sleep)");
+  set_tx_standby(true);
+  publish_control_status_(control_enabled_ ? "Listening" : "Disabled");
+}
+
+void EsparCanComponent::set_control_enabled(bool on) {
+  if (!auto_standby_) return;
+  if (on == control_enabled_) return;
+  if (on && foreign_ctrl_present_) {
+    ESP_LOGW(TAG, "HA control not enabled: another controller is talking on the bus");
+    publish_control_status_("Disabled - remote seen");
+    return;
+  }
+  if (!on) {
+    disable_control_("Disabled");
+    return;
+  }
+  control_enabled_ = true;
+  ESP_LOGI(TAG, "HA control enabled");
+  publish_control_status_(tx_standby_ ? "Listening" : "In control");
+}
+
+// Stop trying: no check, no command. If the node was in control, it goes quiet
+// at once (a Pro on the bus takes over; without one the heater stops by itself).
+void EsparCanComponent::disable_control_(const char *status) {
+  control_enabled_  = false;
+  pro_check_active_ = false;
+  if (!tx_standby_) {
+    if (foreign_ctrl_present_) {
+      set_tx_standby(true);
+      twai_clear_transmit_queue();
+    }
+    // else: switched off by hand while in control — command OFF and let the
+    // normal path stop the heater (cooldown) and return to standby when idle.
+  }
+  if (this->mode != climate::CLIMATE_MODE_OFF) {
+    this->mode = climate::CLIMATE_MODE_OFF;
+    if (!tx_standby_) apply_climate_mode_();
+    this->publish_state();
+  }
+  ESP_LOGI(TAG, "HA control disabled (%s)", status);
+  publish_control_status_(status);
+}
+
+// TEST ONLY: FAN even with another controller on the bus (to watch the Pro).
+void EsparCanComponent::set_force_fan_test(bool on) {
+  if (on == force_test_) return;
+  if (on) {
+    if (!auto_standby_ || locked_out_) {
+      ESP_LOGW(TAG, "Forced FAN test refused (%s)", locked_out_ ? "heater locked out" : "needs auto_standby");
+      return;
+    }
+    // heater_d1_state_ == 0: no status seen since boot (bus asleep) — taken as idle
+    if (heater_d1_state_ != 0 && heater_active_()) {
+      ESP_LOGW(TAG, "Forced FAN test refused: heater not idle (D1=%02X%s)", heater_d1_state_, cooldown_ ? ", cooldown" : "");
+      return;
+    }
+    force_test_       = true;
+    force_test_since_ = millis();
+    pro_check_active_ = false;
+    ESP_LOGW(TAG, "Forced FAN test START — FAN even if another controller talks, ends after %lu s",
+             (unsigned long) (FORCE_TEST_MAX_MS / 1000));
+    this->mode = climate::CLIMATE_MODE_FAN_ONLY;
+    set_tx_standby(false);   // clears foreign_ctrl_present_: the Pro's next frame is logged
+    apply_climate_mode_();
+    auto_idle_since_ = millis();
+    this->publish_state();
+    publish_control_status_(clone_test_ ? "Test: clone + FAN" : "Test: forced FAN");
+    return;
+  }
+  force_test_ = false;
+  this->mode  = climate::CLIMATE_MODE_OFF;
+  if (clone_test_) {
+    // The clone goes on, awake and commanding Off like a Pro that was switched off
+    if (!tx_standby_) apply_climate_mode_();
+    ESP_LOGW(TAG, "Forced FAN test END — clone goes on, commanding Off");
+    this->publish_state();
+    publish_control_status_("Test: clone");
+    return;
+  }
+  if (!tx_standby_) {
+    if (foreign_ctrl_present_) {
+      // The Pro is there and sends its own command: go quiet, it is in charge.
+      set_tx_standby(true);
+      twai_clear_transmit_queue();
+    } else {
+      apply_climate_mode_();   // no other controller: normal OFF, standby once idle
+    }
+  }
+  ESP_LOGW(TAG, "Forced FAN test END — %s", tx_standby_ ? "back to listening" : "OFF commanded, standby once idle");
+  this->publish_state();
+  publish_control_status_(tx_standby_ ? (control_enabled_ ? "Listening" : "Disabled") : "In control");
+}
+
+// TEST ONLY: forced FAN as "unit 2" (node 0x0E), see the header.
+void EsparCanComponent::set_unit2_fan_test(bool on) {
+  if (on) {
+    if (unit2_test_) return;
+    if (force_test_ || clone_test_ || node_scan_on_ || cand_on_) {
+      ESP_LOGW(TAG, "Unit-2 FAN test refused: another test is running");
+      return;
+    }
+    unit2_test_  = true;           // set first: no 0x60D / init burst from here on
+    unit2_since_ = millis();
+    set_force_fan_test(true);
+    if (!force_test_) {            // refused (heater not idle, locked out...)
+      unit2_test_ = false;
+      return;
+    }
+    ESP_LOGW(TAG, "Unit-2 FAN test START — node 0x0E (0x60E), FAN on 0x54–0x57, no init burst, ends after %lu s",
+             (unsigned long) (UNIT2_TEST_MAX_MS / 1000));
+    publish_control_status_("Test: unit 2 FAN");
+    return;
+  }
+  if (!unit2_test_ || !force_test_) return;
+  unit2_end_ = millis();
+  set_force_fan_test(false);       // Off (or standby if the Pro talks); unit2_test_ stays on until the loop ends it
+  ESP_LOGW(TAG, "Unit-2 FAN test END — Off as node 0x0E, then listening");
+}
+
+void EsparCanComponent::start_roll_call(uint32_t ms) {
+  if (!(pro1_test_ && clone_test_)) { ESP_LOGW(TAG, "Roll call: only during the Pro n°1 test"); return; }
+  rollcall_on_    = true;
+  rollcall_until_ = millis() + ms;
+  settings_dirty_ = true;
+  ESP_LOGW(TAG, "Pro n°1 test: roll call START (0x60D D2 = 11) for %lu s", (unsigned long) (ms / 1000));
+}
+
+// TEST ONLY (roles swapped): the board is "Pro n°1", see the header.
+void EsparCanComponent::set_pro1_test(bool on) {
+  if (on) {
+    if (pro1_test_) return;
+    if (force_test_ || clone_test_ || unit2_test_ || nm_unit2_ || node_scan_on_ || cand_on_) {
+      ESP_LOGW(TAG, "Pro n°1 test refused: another test is running");
+      return;
+    }
+    pro1_test_ = true; pro1_seen_other_ = false; rollcall_on_ = false;
+    set_clone_same_id(false);       // another Pro's identity (82 B6 09), not the real one's
+    set_clone_test(true);
+    if (!clone_test_) { pro1_test_ = false; return; }
+    ESP_LOGW(TAG, "Pro n°1 test START — 0x60D %02X %02X %02X (running), Off + settings; roll call when another Pro shows up",
+             ctrl_id_[0] | 0x01, ctrl_id_[1], ctrl_id_[2]);
+    publish_control_status_("Test: Pro 1");
+    return;
+  }
+  if (!pro1_test_) return;
+  rollcall_on_ = false;
+  set_clone_test(false);
+  pro1_test_ = false;
+  ESP_LOGW(TAG, "Pro n°1 test END");
+}
+
+// TEST ONLY: clone of the Pro's start-up, present as node 0x0E (see the header).
+void EsparCanComponent::set_unit2_clone_test(bool on) {
+  if (on) {
+    if (nm_unit2_) return;
+    if (force_test_ || clone_test_ || unit2_test_ || node_scan_on_ || cand_on_) {
+      ESP_LOGW(TAG, "Unit-2 clone test refused: another test is running");
+      return;
+    }
+    nm_unit2_ = true;               // first: no 0x60D from the very first frame
+    set_clone_same_id(true);        // the Pro's settings (0x62 F0, −2 °C offset)
+    set_clone_test(true);
+    if (!clone_test_) { nm_unit2_ = false; set_clone_same_id(false); return; }
+    ESP_LOGW(TAG, "Unit-2 clone test START — node 0x0E (0x60E), Off + 0x65 + init burst copied from the Pro, again at its roll call");
+    publish_control_status_("Test: unit 2 clone");
+    return;
+  }
+  if (!nm_unit2_ || !clone_test_) return;
+  nm_unit2_end_ = millis();
+  set_clone_test(false);            // nm_unit2_ stays on until the loop puts us back to listening
+  ESP_LOGW(TAG, "Unit-2 clone test END");
+}
+
+// TEST ONLY: act as an awake clone of the Pro (identity, settings, room value).
+void EsparCanComponent::set_clone_test(bool on) {
+  if (on == clone_test_) return;
+  if (on) {
+    if (!auto_standby_ || locked_out_) {
+      ESP_LOGW(TAG, "Clone test refused (%s)", locked_out_ ? "heater locked out" : "needs auto_standby");
+      return;
+    }
+    for (int i = 0; i < 3; i++) saved_ctrl_id_[i] = ctrl_id_[i];
+    saved_62_ = init_62_last_;
+    clone_copy_active_ = clone_same_id_;
+    if (clone_copy_active_) {
+      ctrl_id_[0] = (CLONE_CTRL_ID >> 16) & 0xFF;
+      ctrl_id_[1] = (CLONE_CTRL_ID >> 8) & 0xFF;
+      ctrl_id_[2] = CLONE_CTRL_ID & 0xFF;
+      init_62_last_ = CLONE_INIT_0X62;
+    }
+    clone_test_   = true;
+    clone_reannounced_ = false;
+    clone_since_  = millis();
+    pro_check_active_ = false;
+    if (pro_room_valid_) {
+      ESP_LOGW(TAG, "Clone test START (%s) — 0x60D %02X %02X %02X, 0x62 D8 %02X, 0x63 D1 %02X, room word %04X (from the Pro), ends after %lu s",
+               clone_copy_active_ ? "exact copy" : "other Pro", ctrl_id_[0], ctrl_id_[1], ctrl_id_[2], init_62_last_, clone_0x63_d1_(), pro_room_word_,
+               (unsigned long) (CLONE_TEST_MAX_MS / 1000));
+    } else {
+      ESP_LOGW(TAG, "Clone test START (%s) — 0x60D %02X %02X %02X, 0x62 D8 %02X, 0x63 D1 %02X, room value NOT seen from the Pro since boot (own value used), ends after %lu s",
+               clone_copy_active_ ? "exact copy" : "other Pro", ctrl_id_[0], ctrl_id_[1], ctrl_id_[2], init_62_last_, clone_0x63_d1_(),
+               (unsigned long) (CLONE_TEST_MAX_MS / 1000));
+    }
+    if (!force_test_) this->mode = climate::CLIMATE_MODE_OFF;
+    if (tx_standby_) set_tx_standby(false);   // fresh init burst with the clone identity
+    else { foreign_ctrl_present_ = false; restart_handshake_(); }
+    apply_climate_mode_();
+    auto_idle_since_ = millis();
+    this->publish_state();
+    publish_control_status_(force_test_ ? "Test: clone + FAN" : "Test: clone");
+    return;
+  }
+  clone_test_ = false;
+  clone_copy_active_ = false;
+  for (int i = 0; i < 3; i++) ctrl_id_[i] = saved_ctrl_id_[i];
+  init_62_last_ = saved_62_;
+  if (force_test_) {
+    // The forced FAN test goes on, with the node's own identity again
+    ESP_LOGW(TAG, "Clone test END — forced FAN goes on with the own identity");
+    if (!tx_standby_) restart_handshake_();
+    publish_control_status_("Test: forced FAN");
+    return;
+  }
+  this->mode = climate::CLIMATE_MODE_OFF;
+  if (!tx_standby_) {
+    if (foreign_ctrl_present_) {
+      set_tx_standby(true);
+      twai_clear_transmit_queue();
+    } else {
+      apply_climate_mode_();
+    }
+  }
+  ESP_LOGW(TAG, "Clone test END — %s", tx_standby_ ? "back to listening" : "OFF commanded, standby once idle");
+  this->publish_state();
+  publish_control_status_(tx_standby_ ? (control_enabled_ ? "Listening" : "Disabled") : "In control");
+}
+
+void EsparCanComponent::set_wake_node(uint8_t n) {
+  if (n < 0x01 || n > 0x1F || n == 0x0D) {
+    ESP_LOGW(TAG, "Presence number %02X refused (allowed 01–1F except 0D)", n);
+    return;
+  }
+  wake_node_ = n;
+  ESP_LOGW(TAG, "Presence number now %02X (0x%03X)", n, 0x600 + n);
+}
+
+void EsparCanComponent::set_wake_heartbeat(bool on) {
+  if (on == wake_hb_on_) {
+    if (on) wake_hb_since_ = millis();  // extend
+    return;
+  }
+  wake_hb_on_ = on;
+  if (on) {
+    wake_hb_since_  = millis();
+    t_wake_hb_last_ = wake_hb_since_ - INTERVAL_HEARTBEAT_MS;
+  }
+  ESP_LOGI(TAG, "Wake heartbeat (0x%03X) %s", 0x600 + wake_node_, on ? "ON" : "OFF");
+}
+
+void EsparCanComponent::set_node_scan(bool on) {
+  if (on == node_scan_on_) return;
+  node_scan_on_ = on;
+  if (on) {
+    if (node_scan_lo_ < 1) node_scan_lo_ = 1;
+    if (node_scan_hi_ < node_scan_lo_) node_scan_hi_ = node_scan_lo_;
+    node_scan_next_  = node_scan_lo_;
+    node_scan_since_ = millis();
+    node_scan_sent_  = 0;
+    ESP_LOGW(TAG, "Node scan START — NM on 0x%03X..0x%03X (D1 %02X..%02X, not 0D/25), D3-D8 %s, ends after %lu s",
+             0x600 + node_scan_lo_, 0x600 + node_scan_hi_, node_scan_lo_, node_scan_hi_,
+             node_scan_pro_data_ ? "44 73 05 20 70 00" : "00", (unsigned long) (NODE_SCAN_MAX_MS / 1000));
+  } else {
+    ESP_LOGW(TAG, "Node scan END — %lu frames sent", (unsigned long) node_scan_sent_);
+  }
+}
+
+// IDs the candidate test must never send on: the Pro's command and settings frames,
+// the heater's frames, network management and diagnostics.
+static bool cand_forbidden_(uint32_t id) {
+  return id == 0 || (id >= 0x54 && id <= 0x57) || (id >= 0x5C && id <= 0x6D) || id == 0x10A ||
+         (id >= 0x2C4 && id <= 0x2C6) || (id >= 0x2CE && id <= 0x2D0) || id >= 0x600;
+}
+static constexpr uint32_t CAND_FAN_MS  = 6000;
+static constexpr uint32_t CAND_OFF_MS  = 1000;
+static constexpr uint32_t CAND_GAP_MS  = 2000;
+static constexpr uint32_t CAND_ERR_MAX = 20;
+
+void EsparCanComponent::send_clock_test(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se, bool set, uint8_t counter) {
+  // Same layout as the Pro's 0x10A (10 00 01 20 10 01 = Mon 00:00:01, never set)
+  const uint8_t d[6] = {(uint8_t) (0x10 | (wd & 0x07)), (uint8_t) (((mi & 0x3F) << 2) | (set ? 0x03 : 0x00)),
+                        (uint8_t) ((se & 0x3F) | ((counter & 0x03) << 6)),
+                        (uint8_t) (0x20 | (h & 0x1F)), 0x10, 0x01};
+  tx_raw_(0x10A, d, 6);
+  ESP_LOGW(TAG, "Clock test: 0x10A %02X %02X %02X %02X %02X %02X sent (day %u %02u:%02u:%02u)",
+           d[0], d[1], d[2], d[3], d[4], d[5], wd, h, mi, se);
+}
+
+void EsparCanComponent::send_timer_test(uint8_t day_mask, uint8_t h, uint8_t mi, uint8_t dur_min, bool active,
+                                        uint8_t counter) {
+  // Pro layout (0x67 = timer 1): BE, weekdays, 0x20|hour, minute, mode, 0x80 active | minutes, counter, 00.
+  // Factory value seen on the D2's Pro: BE 3E 27 00 01 1E 00 00 (Mo-Fr 07:00 heat 30 min, inactive).
+  if (dur_min < 1 || dur_min > 30) dur_min = 10;   // test: short runs only
+  const uint8_t d[8] = {0xBE, (uint8_t) (day_mask & 0xFE), (uint8_t) (0x20 | (h & 0x1F)), (uint8_t) (mi & 0x3F),
+                        0x02 /* fan, never heat */, (uint8_t) ((active ? 0x80 : 0x00) | (dur_min & 0x7F)),
+                        (uint8_t) (counter & 0x03), 0x00};
+  tx_raw_(0x67, d, 8);
+  ESP_LOGW(TAG, "Timer test: 0x67 %02X %02X %02X %02X %02X %02X %02X %02X sent (mask %02X %02u:%02u fan %u min %s)",
+           d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[1], h, mi, dur_min, active ? "ACTIVE" : "inactive");
+}
+
+void EsparCanComponent::tx_raw_(uint32_t id, const uint8_t *d, uint8_t len) {
+  twai_message_t msg = {};
+  msg.identifier       = id;
+  msg.data_length_code = len;
+  memcpy(msg.data, d, len);
+  twai_transmit(&msg, 0);
+}
+
+void EsparCanComponent::set_cand_fan_test(bool on) {
+  if (on == cand_on_) return;
+  if (!on) {
+    cand_on_ = false;
+    ESP_LOGW(TAG, "Candidate FAN test END%s", cand_success_ ? " (a candidate worked)" : "");
+    return;
+  }
+  const uint32_t now = millis();
+  if ((now - heater_last_seen_) > 1000 || heater_d1_state_ != HEATER_STATE_IDLE || node_scan_on_ ||
+      force_test_ || clone_test_ || locked_out_) {
+    ESP_LOGW(TAG, "Candidate FAN test refused (bus asleep, heater not Idle, or another test running)");
+    return;
+  }
+  cand_count_ = 0;
+  for (uint32_t id = cand_base_; id < 0x600 && cand_count_ < 4; id++)
+    if (!cand_forbidden_(id)) cand_ids_[cand_count_++] = id;
+  if (cand_count_ == 0) {
+    ESP_LOGW(TAG, "Candidate FAN test refused (no allowed ID from 0x%03lX)", (unsigned long) cand_base_);
+    return;
+  }
+  twai_status_info_t st;
+  cand_err_base_ = (twai_get_status_info(&st) == ESP_OK) ? st.bus_error_count : 0;
+  cand_on_ = true;
+  cand_success_ = false;
+  cand_idx_ = 0;
+  cand_phase_ = 0;
+  cand_phase_since_ = now;
+  cand_t_last_ = now - 200;
+  ESP_LOGW(TAG, "Candidate FAN test START — FAN on 0x%03lX (%lu s), then the next ID", (unsigned long) cand_ids_[0],
+           (unsigned long) (CAND_FAN_MS / 1000));
+}
+
+void EsparCanComponent::cand_abort_(const char *why) {
+  if (!cand_on_) return;
+  cand_on_ = false;
+  ESP_LOGE(TAG, "Candidate FAN test ABORTED on 0x%03lX: %s", (unsigned long) cand_ids_[cand_idx_], why);
+}
+
+// Every frame seen during the test: anything unexpected stops it at once.
+void EsparCanComponent::cand_check_rx_(const twai_message_t &msg) {
+  const uint32_t id = msg.identifier;
+  const bool known = (id >= 0x54 && id <= 0x57) || (id >= 0x5C && id <= 0x6D) || id == 0x10A ||
+                     (id >= 0x2C4 && id <= 0x2C6) || id == 0x60D || id == 0x625 || id == 0x73C || id == 0x7A0;
+  if (!known) {
+    char why[48];
+    snprintf(why, sizeof(why), "unexpected frame 0x%03lX", (unsigned long) id);
+    cand_abort_(why);
+    return;
+  }
+  if (id == 0x60D && msg.data_length_code >= 3 && !(msg.data[2] & 0x01)) {
+    cand_abort_("the Pro restarted");
+    return;
+  }
+  if (id == 0x2C4 && msg.data_length_code >= 1) {
+    const uint8_t d1 = msg.data[0];
+    if (d1 == 0x21) {
+      if (cand_phase_ == 0 && !cand_success_) {
+        cand_success_ = true;
+        ESP_LOGW(TAG, "Candidate FAN test: HEATER FANS with FAN on 0x%03lX — sending Off on it, then ending",
+                 (unsigned long) cand_ids_[cand_idx_]);
+        cand_phase_ = 1;
+        cand_phase_since_ = millis();
+      }
+    } else if (d1 != 0x03 && d1 != 0x00) {
+      char why[48];
+      snprintf(why, sizeof(why), "heater state D1=%02X", d1);
+      cand_abort_(why);
+    }
+  }
+}
+
+void EsparCanComponent::handle_cand_test_(uint32_t now) {
+  twai_status_info_t st;
+  if (twai_get_status_info(&st) == ESP_OK && (st.bus_error_count - cand_err_base_) > CAND_ERR_MAX) {
+    cand_abort_("bus errors");
+    return;
+  }
+  const uint32_t in_phase = now - cand_phase_since_;
+  const uint32_t id = cand_ids_[cand_idx_];
+  if (cand_phase_ == 0 && in_phase >= CAND_FAN_MS) {
+    cand_phase_ = 1; cand_phase_since_ = now;
+    ESP_LOGI(TAG, "Candidate 0x%03lX: no reaction — Off on it", (unsigned long) id);
+  } else if (cand_phase_ == 1 && in_phase >= CAND_OFF_MS) {
+    if (cand_success_) { set_cand_fan_test(false); return; }
+    cand_phase_ = 2; cand_phase_since_ = now;
+  } else if (cand_phase_ == 2 && in_phase >= CAND_GAP_MS) {
+    if (++cand_idx_ >= cand_count_) { set_cand_fan_test(false); return; }
+    cand_phase_ = 0; cand_phase_since_ = now;
+    ESP_LOGW(TAG, "Candidate FAN test: FAN on 0x%03lX", (unsigned long) cand_ids_[cand_idx_]);
+  }
+  if (cand_phase_ == 2 || (now - cand_t_last_) < 200) return;
+  cand_t_last_ = now;
+  const uint16_t room = room_word_();
+  const uint8_t fan[8] = {0x01, 0x02, 0xFE, 0xFF, static_cast<uint8_t>(room & 0xFF), static_cast<uint8_t>(room >> 8), 0x00, 0x00};
+  const uint8_t off[8] = {0x00, 0x00, 0xFE, 0xFF, static_cast<uint8_t>(room & 0xFF), static_cast<uint8_t>(room >> 8), 0x00, 0x00};
+  tx_raw_(cand_ids_[cand_idx_], cand_phase_ == 0 ? fan : off, 8);
+}
+
+// Fills the TX queue (default 5) up to 4 frames each loop, so other frames still fit.
+
+// ── TEST: read-only identifier scan (UDS 0x22) ─────────────────────────────
+void EsparCanComponent::set_did_scan(bool on) {
+  if (on == did_scan_on_) return;
+  uint32_t now = millis();
+  if (on) {
+    if (other_tester_seen_ && (now - t_other_tester_) < 30000) {
+      ESP_LOGW("didscan", "refused: another tester used 0x7A0 less than 30 s ago");
+      return;
+    }
+    if (did_hi_ < did_lo_) did_hi_ = did_lo_;
+    did_scan_on_ = true;
+    did_next_ = did_lo_;
+    did_waiting_ = false;
+    did_exp_ = 0;
+    did_hits_ = 0;
+    did_timeouts_ = 0;
+    t_did_done_ = t_did_wake_ = did_idle_since_ = now;
+    set_wake_heartbeat(true);
+    ESP_LOGW("didscan", "START %04X-%04X (read-only 0x22)", did_lo_, did_hi_);
+  } else {
+    did_scan_on_ = false;
+    did_waiting_ = false;
+    set_wake_heartbeat(false);
+    ESP_LOGW("didscan", "END next=%04lX hits=%lu", (unsigned long) did_next_, (unsigned long) did_hits_);
+  }
+}
+
+void EsparCanComponent::handle_did_scan_(uint32_t now) {
+  if ((now - t_did_wake_) > 30000) { set_wake_heartbeat(true); t_did_wake_ = now; }
+  if (!did_waiting_) {
+    if ((now - heater_last_seen_) > 1000 || (now - bus_awake_since_) < 3000) {
+      if ((now - did_idle_since_) > 15000) { ESP_LOGW("didscan", "bus not awake — scan stopped"); set_did_scan(false); }
+      return;
+    }
+    did_idle_since_ = now;
+    if (did_next_ > did_hi_) { set_did_scan(false); return; }
+    if ((now - t_did_done_) < 4) return;
+    did_cur_ = static_cast<uint16_t>(did_next_++);
+    if ((did_cur_ & 0xFF) == 0) ESP_LOGI("didscan", "at %04X, hits so far %lu", did_cur_, (unsigned long) did_hits_);
+    const uint8_t d[8] = {0x03, UDS_READ_DATA, static_cast<uint8_t>(did_cur_ >> 8), static_cast<uint8_t>(did_cur_ & 0xFF),
+                          DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD};
+    send_diag_frame_(d);
+    did_waiting_ = true;
+    did_exp_ = 0;
+    did_len_ = 0;
+    did_fc_retry_ = 0;
+    t_did_req_ = t_did_rx_ = now;
+    return;
+  }
+  if (did_exp_ > 0) {  // long answer in progress
+    if ((now - t_did_rx_) > 150) {
+      if (did_fc_retry_ < 30) {  // the heater may be waiting for the next flow control (a Pro's FC has block size 8)
+        const uint8_t fc[8] = {0x30, 0x00, 0x02, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD};
+        send_diag_frame_(fc);
+        did_fc_retry_++;
+        t_did_rx_ = now;
+      } else {
+        ESP_LOGW("didscan", "%04X incomplete: %u of %u bytes", did_cur_, did_len_, did_exp_);
+        did_waiting_ = false; did_exp_ = 0; t_did_done_ = now;
+      }
+    }
+    return;
+  }
+  if ((now - t_did_req_) > 300) {
+    ESP_LOGW("didscan", "%04X no answer", did_cur_);
+    did_waiting_ = false; t_did_done_ = now;
+    if (++did_timeouts_ >= 20) { ESP_LOGW("didscan", "20 requests without answer — scan stopped"); set_did_scan(false); }
+  }
+}
+
+void EsparCanComponent::handle_did_scan_frame_(const twai_message_t &msg) {
+  if (!did_waiting_) return;
+  const uint8_t *b = msg.data;
+  uint8_t dlc = msg.data_length_code;
+  switch (b[0] >> 4) {
+    case 0x0: {
+      uint8_t len = b[0] & 0x0F;
+      if (len == 0 || len > dlc - 1) return;
+      did_scan_finish_(b + 1, len);
+      break;
+    }
+    case 0x1: {
+      if (dlc < 8) return;
+      uint16_t exp = (static_cast<uint16_t>(b[0] & 0x0F) << 8) | b[1];
+      if (exp > sizeof(did_buf_)) {
+        ESP_LOGW("didscan", "%04X answer too long (%u bytes), first bytes %02X %02X %02X %02X %02X %02X",
+                 did_cur_, exp, b[2], b[3], b[4], b[5], b[6], b[7]);
+        did_waiting_ = false; t_did_done_ = millis();
+        return;
+      }
+      did_exp_ = exp;
+      did_len_ = 6;
+      for (int i = 0; i < 6; i++) did_buf_[i] = b[2 + i];
+      did_seq_ = 1;
+      const uint8_t fc[8] = {0x30, 0x00, 0x02, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD, DIAG_PAD};
+      send_diag_frame_(fc);
+      t_did_rx_ = millis();
+      break;
+    }
+    case 0x2: {
+      if (did_exp_ == 0 || (b[0] & 0x0F) != did_seq_) return;
+      did_seq_ = (did_seq_ + 1) & 0x0F;
+      for (int i = 1; i < dlc && did_len_ < did_exp_; i++) did_buf_[did_len_++] = b[i];
+      t_did_rx_ = millis();
+      did_fc_retry_ = 0;
+      if (did_len_ >= did_exp_) did_scan_finish_(did_buf_, did_exp_);
+      break;
+    }
+    default: break;
+  }
+}
+
+void EsparCanComponent::did_scan_finish_(const uint8_t *data, uint16_t len) {
+  if (len >= 3 && data[0] == 0x7F && data[1] == UDS_READ_DATA) {
+    if (data[2] == 0x78) { t_did_req_ = millis(); return; }  // response pending
+    if (data[2] != 0x31) ESP_LOGI("didscan", "%04X NRC %02X", did_cur_, data[2]);
+  } else if (len >= 3 && data[0] == (UDS_READ_DATA | 0x40) && data[1] == (did_cur_ >> 8) && data[2] == (did_cur_ & 0xFF)) {
+    did_hits_++;
+    uint16_t n = len - 3;
+    if (n == 0) ESP_LOGI("didscan", "%04X [0]", did_cur_);
+    for (uint16_t off = 0; off < n; off += 24) {
+      char hex[24 * 3 + 1];
+      int p = 0;
+      for (uint16_t i = off; i < n && i < off + 24; i++) p += snprintf(hex + p, sizeof(hex) - p, "%02X ", data[3 + i]);
+      ESP_LOGI("didscan", "%04X [%u] +%u: %s", did_cur_, n, off, hex);
+    }
+  } else {
+    return;  // not the answer to our request
+  }
+  did_waiting_ = false;
+  did_exp_ = 0;
+  did_timeouts_ = 0;
+  t_did_done_ = millis();
+}
+
+void EsparCanComponent::handle_node_scan_(uint32_t now) {
+  if ((now - node_scan_since_) > NODE_SCAN_MAX_MS) {
+    set_node_scan(false);
+    return;
+  }
+  twai_status_info_t st;
+  if (twai_get_status_info(&st) != ESP_OK || st.state != TWAI_STATE_RUNNING) return;
+  int room = 4 - static_cast<int>(st.msgs_to_tx);
+  for (int guard = 0; room > 0 && guard < 16; guard++) {
+    uint8_t n = node_scan_next_;
+    node_scan_next_ = (n >= node_scan_hi_) ? node_scan_lo_ : static_cast<uint8_t>(n + 1);
+    if (n == 0x0D || n == 0x25) continue;
+    twai_message_t msg = {};
+    msg.identifier       = 0x600 + n;
+    msg.data_length_code = 8;
+    msg.data[0] = n;
+    msg.data[1] = 0x10;
+    if (node_scan_pro_data_) {
+      static const uint8_t ud[6] = {0x44, 0x73, 0x05, 0x20, 0x70, 0x00};
+      memcpy(msg.data + 2, ud, 6);
+    }
+    if (twai_transmit(&msg, 0) != ESP_OK) break;
+    node_scan_sent_++;
+    room--;
+  }
+}
+
+// Sent also in CAN standby: it controls nothing, it only keeps the bus awake.
+void EsparCanComponent::send_wake_heartbeat_() {
+  const uint8_t d[8] = {wake_node_, 0x10, 0x44, 0x73, 0x05, 0x20, 0x70, 0x00};
+  twai_message_t msg = {};
+  msg.identifier       = 0x600 + wake_node_;
+  msg.data_length_code = 8;
+  memcpy(msg.data, d, 8);
+  twai_transmit(&msg, 0);
+}
+
+void EsparCanComponent::publish_control_status_(const char *s) {
+  if (control_status_ == s) return;
+  control_status_ = s;
+  ESP_LOGI(TAG, "Control status: %s", s);
+  if (control_status_sensor_) control_status_sensor_->publish_state(control_status_);
+}
+
 // 0x65 periodic status burst — 4 frames per group, D3 cycles 01→02→03
 // Groups spaced 10s apart; frames within a group spaced 150ms apart
 void EsparCanComponent::handle_status_burst_(uint32_t now) {
+  if (unit2_test_) return;       // unit-2 test: 0x65 is the Pro's
   if (!burst_in_progress_) {
     if ((now - t_status_last_) >= INTERVAL_STATUS_MS) {
       burst_in_progress_ = true;
@@ -1469,6 +2317,7 @@ void EsparCanComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Controller ID (0x60D D3-D5): %02X %02X %02X | 0x62 D8: 0x%02X",
                 ctrl_id_[0], ctrl_id_[1], ctrl_id_[2], init_62_last_);
   ESP_LOGCONFIG(TAG, "  Auto-clear IDLE lock: %s", auto_clear_idle_lock_ ? "yes" : "no");
+  ESP_LOGCONFIG(TAG, "  Auto standby: %s", auto_standby_ ? "yes (listen while idle, check for another controller first)" : "no");
   ESP_LOGCONFIG(TAG, "  Regulation: heater, on %s",
                 room_sensor_controller_ && current_temp_sensor_ != nullptr
                     ? "current_temperature_sensor (its own sensor while that is unavailable or stale)"
@@ -1486,6 +2335,8 @@ void EsparCanComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  Diagnostics (UDS 0x%03lX → 0x%03lX, read-only): every %lus while active, %lus while idle",
                   (unsigned long) DIAG_REQUEST_ID, (unsigned long) DIAG_RESPONSE_ID,
                   (unsigned long)(diag_interval_ms_ / 1000), (unsigned long)(DIAG_IDLE_INTERVAL_MS / 1000));
+    if (diag_in_standby_)
+      ESP_LOGCONFIG(TAG, "  Diagnostics also in CAN standby, only while the bus is awake");
     LOG_BINARY_SENSOR("  ", "Flame Detected",      flame_detected_sensor_);
     LOG_TEXT_SENSOR("  ",   "Combustion Phase",    combustion_phase_sensor_);
     LOG_SENSOR("  ",        "Flame Temperature",   flame_temperature_sensor_);

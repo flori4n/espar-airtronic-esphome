@@ -91,6 +91,37 @@ static constexpr uint32_t HEARTBEAT_TIMEOUT_MS  = 10000;  // loss of 0x625 (heat
 static constexpr uint32_t STARTUP_TIMEOUT_MS    = 90000;  // stuck in STARTUP state
 static constexpr uint8_t  MAX_FAILED_STARTS     =    10;  // → lockout
 static constexpr uint32_t FOREIGN_CTRL_TIMEOUT_MS = 5000; // other controller considered gone after this
+
+// ── Auto standby (auto_standby: true) ────────────────────────────────────
+// The node listens until HEAT / FAN ONLY is asked for. It then sends a
+// network-management wake frame (0x60E) for PRO_CHECK_MS: an EasyStart Pro on
+// the bus wakes up and answers on 0x60D / 0x54 within ~40 ms (seen on a D2 24 V).
+// No answer → the node leaves CAN standby and takes control. Answer → refused.
+// While in control, any frame from another controller → back to standby, OFF.
+// Back in standby AUTO_STANDBY_IDLE_MS after OFF, once the heater is idle.
+static constexpr uint32_t PRO_CHECK_MS          =  1500;
+static constexpr uint32_t AUTO_STANDBY_IDLE_MS  = 30000;
+// Wake frame: the controller network-management heartbeat on node 0x0E
+// (0x600 + node, D1 = node). Tested with a Pro on the bus: it wakes the bus
+// and the Pro, no bus errors, no stored fault.
+static constexpr uint32_t WAKE_HB_ID            = 0x60E;
+static constexpr uint32_t NODE_SCAN_MAX_MS      = 300000; // set_node_scan(true) switches itself off
+static constexpr uint32_t WAKE_HB_MAX_MS        = 120000; // set_wake_heartbeat(true) switches itself off
+// Forced FAN test (set_force_fan_test): FAN even with another controller on the
+// bus, to watch how the Pro reacts. Ends by itself after this long.
+static constexpr uint32_t FORCE_TEST_MAX_MS     = 120000;
+// Unit-2 FAN test (set_unit2_fan_test): forced FAN, but the node shows itself as
+// node 0x0E (0x60E) instead of the Pro's 0x60D, sends no init burst and no 0x65.
+static constexpr uint32_t UNIT2_TEST_MAX_MS     = 60000;
+// Clone test (set_clone_test): the node acts as an awake EasyStart Pro with the
+// identity and settings of the Pro seen on this bus (D2 24 V capture: 0x60D
+// 0D 10 45 73 04 20 70 00, 0x62 D8 F0, 0x63 D1 1E = −2.0 °C offset), commanding
+// Off (or FAN with the forced FAN test), and keeps talking when the real Pro
+// joins. Ends by itself after this long.
+static constexpr uint32_t CLONE_TEST_MAX_MS     = 600000;
+static constexpr uint32_t CLONE_CTRL_ID         = 0x457304;
+static constexpr uint8_t  CLONE_INIT_0X62       = 0xF0;
+static constexpr uint8_t  CLONE_0X63_OFFSET     = 0x1E;
 // Timings mimic the manual sequence that released the lock every time:
 // FAN held ≥5 s, then IDLE. Short early pulses (600 ms, ~2 s after power-up)
 // failed and left the lock harder to clear, so wait for the heater to settle.
@@ -108,6 +139,9 @@ static constexpr uint32_t DIAG_GAP_MS            =    50;  // pause between requ
 static constexpr uint32_t DIAG_IDLE_INTERVAL_MS  = 60000;  // sweep period while the heater idles
 static constexpr uint32_t DIAG_HOURS_INTERVAL_MS = 60000;  // FD17 counters move once a minute
 static constexpr uint8_t  DIAG_MAX_TIMEOUTS      =    10;  // consecutive → fall back to the idle period
+static constexpr uint32_t DIAG_WAKE_SETTLE_MS    =  5000;  // in standby: stay quiet this long after the bus woke up (a Pro asks right after waking it)
+static constexpr uint32_t DIAG_BUS_AWAKE_MS      =  1000;  // in standby: ask only while heater frames keep coming
+static constexpr uint32_t DIAG_OTHER_TESTER_MS   = 300000; // stay quiet this long after another tester (e.g. the Pro error menu) used 0x7A0
 static constexpr uint8_t  DIAG_PAD               =  0xAA;
 static constexpr size_t   DIAG_BUF_SIZE          =    64;  // longest polled answer is 31 bytes
 static constexpr uint8_t  UDS_READ_DATA          =  0x22;  // ReadDataByIdentifier
@@ -187,6 +221,113 @@ class EsparCanComponent : public climate::Climate,
                            ota::OTAComponent *comp) override;
 #endif
   void set_tx_standby(bool s);
+  bool get_tx_standby() const { return tx_standby_; }
+  // Auto standby: listen while idle, check for another controller before taking
+  // control, hand over as soon as one talks. See PRO_CHECK_MS above.
+  void set_auto_standby(bool b) { auto_standby_ = b; if (b) tx_standby_ = true; }
+  void set_control_status_sensor(text_sensor::TextSensor *s) { control_status_sensor_ = s; }
+  // Auto standby only: HA control allowed at all. Off at boot; switched off by
+  // itself as soon as another controller is seen on the bus. While off, every
+  // HEAT / FAN request is refused at once and nothing is sent.
+  void set_control_enabled(bool on);
+  bool get_control_enabled() const { return control_enabled_; }
+  // Wake the bus without controlling anything (0x60E heartbeat every 100 ms, also in
+  // CAN standby): the heater and a Pro send their status while it runs. Switches
+  // itself off after WAKE_HB_MAX_MS.
+  void set_wake_heartbeat(bool on);
+  bool get_wake_heartbeat() const { return wake_hb_on_; }
+  // TEST ONLY: node number of that presence frame (0x600 + n, D1 = n). Default 0x0E.
+  // Allowed 0x01–0x1F except 0x0D (the Pro); heater numbers (0x20–0x2F) refused.
+  void set_wake_node(uint8_t n);
+  uint8_t get_wake_node() const { return wake_node_; }
+  // TEST ONLY (auto standby): command FAN and keep it even if another controller
+  // talks — the protections above are skipped. Refused while the heater is not
+  // idle; HEAT is never forced. Ends after FORCE_TEST_MAX_MS or when switched off.
+  void set_force_fan_test(bool on);
+  bool get_force_fan_test() const { return force_test_; }
+  // TEST ONLY: forced FAN as "unit 2" — presence on 0x60E (node 0x0E, the number
+  // the Pro registered), same 0x54–0x57 as the Pro, no init burst, no 0x65.
+  // Stops after UNIT2_TEST_MAX_MS or if the Pro restarts (0x60D D3 bit 0 = 0).
+  void set_unit2_fan_test(bool on);
+  bool get_unit2_fan_test() const { return unit2_test_; }
+  // TEST ONLY: one 0x10A clock frame (the Pro's layout), sent even in CAN standby.
+  // wd: Monday = 0. Does the Pro take the clock of another unit?
+  // set/counter: "weekday set / time set" flags (B1 bits 0-1) and the 2-bit change
+  // counter (B2 bits 6-7) a real Pro sends once its clock was set in the menu.
+  void send_clock_test(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se, bool set = false, uint8_t counter = 0);
+  // TEST ONLY: one 0x67 frame (timer 1, the Pro's layout), sent even in CAN standby.
+  // Mode is always 02 (fan), never heat. day_mask: bit 1 = Monday ... bit 7 = Sunday.
+  // Does the Pro take a timer (settings) from another unit and run it itself?
+  void send_timer_test(uint8_t day_mask, uint8_t h, uint8_t mi, uint8_t dur_min, bool active, uint8_t counter);
+  // TEST ONLY: exact clone of the Pro's start-up (Off on 0x54–0x57, 0x65, init burst
+  // with the Pro's settings, again when the Pro calls the roll) but present as node
+  // 0x0E on 0x60E — never 0x60D. Does the Pro count it as an added control unit
+  // (MISMATCH at its next power-up)?
+  void set_unit2_clone_test(bool on);
+  bool get_unit2_clone_test() const { return nm_unit2_ && clone_test_; }
+  // TEST ONLY (roles swapped): the board is an awake "Pro n°1" (node 0x0D, another
+  // Pro's identity 82 B6 09, running: D3 bit 0 = 1), commanding Off with its settings.
+  // When another controller's 0x60D shows up (the real Pro arriving), it calls the
+  // roll (0x60D D2 = 11, NM Repeat Message Request) for 30 s and resends its settings,
+  // to record what the real Pro answers when it is not first. Ends after 10 min.
+  void set_pro1_test(bool on);
+  bool get_pro1_test() const { return pro1_test_ && clone_test_; }
+  void start_roll_call(uint32_t ms);   // manual roll call during the test
+  // TEST ONLY (auto standby): act as a clone of the Pro, awake and commanding
+  // Off, ignoring the real Pro. With set_force_fan_test(true) on top: clone + FAN.
+  // The room value sent is the last one the real Pro sent (if seen since boot).
+  void set_clone_test(bool on);
+  bool get_clone_test() const { return clone_test_; }
+  // Clone test identity: false = the node's own (another Pro), true = the exact
+  // copy of the Pro on this bus (CLONE_CTRL_ID, 0x62 F0, −2 °C offset). Taken at
+  // the start of the clone test.
+  void set_clone_same_id(bool b) { clone_same_id_ = b; }
+  bool get_clone_same_id() const { return clone_same_id_; }
+  // TEST ONLY: send 0x63 D3 = 00 instead of 01 in the init burst (next burst)
+  void set_d63_d3_zero(bool b) { d63_d3_zero_ = b; }
+  bool get_d63_d3_zero() const { return d63_d3_zero_; }
+  // TEST ONLY: node scan. NM frame on 0x600+N (D1 = N, D2 = 0x10) for every N in
+  // [lo, hi] except 0x0D (Pro) and 0x25 (heater), sent also in CAN standby, each
+  // node about once a second. Never a command. Ends by itself after NODE_SCAN_MAX_MS.
+  void set_node_scan(bool on);
+  // TEST ONLY, READ-ONLY: ask the heater for every data identifier from lo to hi
+  // (UDS 0x22 on 0x7A0) and log each answer (tag didscan). Never writes anything.
+  // Keeps the bus awake (wake heartbeat) while it runs; stops if another tester talks.
+  void set_did_scan(bool on);
+  bool get_did_scan() const { return did_scan_on_; }
+  void set_did_scan_lo(uint16_t v) { did_lo_ = v; }
+  void set_did_scan_hi(uint16_t v) { did_hi_ = v; }
+  uint16_t get_did_scan_lo() const { return did_lo_; }
+  uint16_t get_did_scan_hi() const { return did_hi_; }
+  uint32_t get_did_scan_pos() const { return did_next_; }
+  bool get_node_scan() const { return node_scan_on_; }
+  void set_node_scan_lo(uint8_t n) { node_scan_lo_ = n; }
+  void set_node_scan_hi(uint8_t n) { node_scan_hi_ = n; }
+  uint8_t get_node_scan_lo() const { return node_scan_lo_; }
+  uint8_t get_node_scan_hi() const { return node_scan_hi_; }
+  // false: D3-D8 = 00; true: D3-D8 = 44 73 05 20 70 00 (Pro-like, as the 0x60E wake frame)
+  void set_node_scan_pro_data(bool b) { node_scan_pro_data_ = b; }
+  bool get_node_scan_pro_data() const { return node_scan_pro_data_; }
+  // Answer the Pro's roll call (its power-up and regroup phases, 0x60D D2 bit 0 set or
+  // D3 bit 0 clear) with the 0x60E frame (unit 0x0E), until 3 s after the call ends.
+  // Also in CAN standby. Needed once the Pro has registered unit 0x0E (else MISMATCH).
+  void set_auto_announce(bool b) { auto_announce_ = b; }
+  bool get_auto_announce() const { return auto_announce_; }
+  // TEST ONLY: FAN request (0x54 FAN layout) on 4 candidate unit-2 command IDs from cand_base,
+  // 6 s each (then 1 s Off on the same ID, 2 s pause), with the 0x60E frame on. Also in
+  // CAN standby. Refused unless the bus is awake and the heater Idle. Stops at once on
+  // anything unexpected: unknown ID, heater state other than Idle/Fan, Pro restart,
+  // bus errors. Never touches the settings IDs 0x5C–0x6D or the diagnostic IDs.
+  void set_cand_fan_test(bool on);
+  bool get_cand_fan_test() const { return cand_on_; }
+  // First candidate ID; the test takes the next 4 allowed IDs from it (default 0x58)
+  void set_cand_base(uint32_t id) { cand_base_ = id; }
+  uint32_t get_cand_base() const { return cand_base_; }
+  // Every received frame, e.g. to log or decode the Pro's frames in YAML:
+  //   id(espar).add_on_frame_callback([](uint32_t can_id, bool ext, const uint8_t *d, uint8_t len) { ... });
+  void add_on_frame_callback(std::function<void(uint32_t, bool, const uint8_t *, uint8_t)> &&cb) {
+    frame_callback_.add(std::move(cb));
+  }
   // Which room temperature the heater regulates on. Can be changed at run time,
   // e.g. from a template select:  - lambda: id(espar).set_room_sensor_controller(x == "External");
   //   false — its own sensor (intake air read over UDS, minus the heater's 3 K)
@@ -217,6 +358,9 @@ class EsparCanComponent : public climate::Climate,
   // ── Diagnostics (UDS, read-only) — only active with a `diagnostics:` block ──
   void set_diagnostics_enabled(bool e)                             { diag_enabled_ = e; }
   void set_diagnostics_interval(uint32_t ms)                       { diag_interval_ms_ = ms; }
+  // Also read in CAN standby (another controller in charge), only while the bus is awake
+  void set_diagnostics_in_standby(bool b)                          { diag_in_standby_ = b; }
+  bool get_diagnostics_in_standby() const                          { return diag_in_standby_; }
   void set_flame_detected_sensor(binary_sensor::BinarySensor *s)   { flame_detected_sensor_ = s; }
   void set_combustion_state_sensor(text_sensor::TextSensor *s)     { combustion_state_sensor_ = s; }
   void set_flame_temperature_sensor(sensor::Sensor *s)             { flame_temperature_sensor_ = s; }
@@ -271,6 +415,8 @@ class EsparCanComponent : public climate::Climate,
   void handle_diagnostics_(uint32_t now);
   bool diag_wanted_(uint8_t item, uint32_t now) const;
   void diag_send_request_(uint8_t item);
+  void send_diag_frame_(const uint8_t *d);
+  bool diag_may_send_(uint32_t now) const;
   void handle_diag_frame_(const twai_message_t &msg);
   void diag_process_response_(const uint8_t *data, uint16_t len);
   // Starting, heating, fan or cooldown — anything but plain IDLE
@@ -383,6 +529,70 @@ class EsparCanComponent : public climate::Climate,
   uint8_t  foreign_ctrl_id_[3]{};
   void     note_foreign_controller_(const twai_message_t &msg);
 
+  // ── Auto standby / wake heartbeat ─────────────────────────────────────
+  bool     auto_standby_{false};
+  bool     control_enabled_{false};
+  void     disable_control_(const char *status);
+  bool     force_test_{false};
+  uint32_t force_test_since_{0};
+  bool     unit2_test_{false};
+  uint8_t  wake_node_{0x0E};
+  bool     nm_unit2_{false};         // heartbeat on 0x60E (node 0x0E) instead of 0x60D
+  bool     pro1_test_{false};
+  bool     pro1_seen_other_{false};
+  bool     rollcall_on_{false};
+  uint32_t rollcall_until_{0};
+  uint32_t nm_unit2_end_{0};
+  uint32_t unit2_since_{0};
+  uint32_t unit2_end_{0};
+  bool     clone_test_{false};
+  bool     clone_same_id_{false};
+  bool     d63_d3_zero_{false};
+  bool     node_scan_on_{false};
+  bool     node_scan_pro_data_{false};
+  uint8_t  node_scan_lo_{1};
+  uint8_t  node_scan_hi_{255};
+  uint8_t  node_scan_next_{1};
+  uint32_t node_scan_since_{0};
+  uint32_t node_scan_sent_{0};
+  void     handle_node_scan_(uint32_t now);
+  bool     auto_announce_{false};
+  uint32_t announce_until_{0};
+  bool     cand_on_{false};
+  bool     cand_success_{false};
+  uint8_t  cand_idx_{0};
+  uint32_t cand_base_{0x58};
+  uint32_t cand_ids_[4]{};
+  uint8_t  cand_count_{0};
+  uint8_t  cand_phase_{0};          // 0 = FAN, 1 = Off, 2 = pause
+  uint32_t cand_phase_since_{0};
+  uint32_t cand_t_last_{0};
+  uint32_t cand_err_base_{0};
+  void     handle_cand_test_(uint32_t now);
+  void     cand_check_rx_(const twai_message_t &msg);
+  void     cand_abort_(const char *why);
+  void     tx_raw_(uint32_t id, const uint8_t *d, uint8_t len);
+  bool     clone_reannounced_{false};  // clone test: init burst re-sent once when the Pro powers up
+  bool     clone_copy_active_{false};   // identity copied for the running clone test
+  uint8_t  clone_0x63_d1_() const { return clone_copy_active_ ? CLONE_0X63_OFFSET : 0x32; }
+  uint32_t clone_since_{0};
+  uint8_t  saved_ctrl_id_[3]{};
+  uint8_t  saved_62_{0};
+  uint16_t pro_room_word_{0};       // last 0x54 D5–D6 sent by another controller
+  bool     pro_room_valid_{false};
+  text_sensor::TextSensor *control_status_sensor_{nullptr};
+  std::string control_status_;
+  bool     pro_check_active_{false};
+  uint32_t pro_check_start_{0};
+  uint32_t auto_idle_since_{0};
+  bool     wake_hb_on_{false};
+  uint32_t wake_hb_since_{0};
+  uint32_t t_wake_hb_last_{0};
+  CallbackManager<void(uint32_t, bool, const uint8_t *, uint8_t)> frame_callback_;
+  void     handle_auto_standby_(uint32_t now);
+  void     send_wake_heartbeat_();
+  void     publish_control_status_(const char *s);
+
   // ── Cooldown (D1=IDLE, D2 bit3 set, D3=0) ─────────────────────────────
   bool     cooldown_{false};
   void restart_handshake_();
@@ -443,6 +653,9 @@ class EsparCanComponent : public climate::Climate,
 
   // ── UDS diagnostics ───────────────────────────────────────────────────
   bool     diag_enabled_{false};      // `diagnostics:` block present
+  bool     diag_in_standby_{false};   // read in CAN standby too (read-only, bus awake only)
+  bool     other_tester_seen_{false}; // another tester's request on 0x7A0 recently
+  uint32_t t_other_tester_{0};
   uint32_t diag_interval_ms_{10000};  // sweep period while the heater is active
   bool     diag_sweep_active_{false};
   bool     diag_sweep_requested_{true};       // sweep once right after connecting / going idle
@@ -458,6 +671,21 @@ class EsparCanComponent : public climate::Climate,
   uint8_t  diag_pending_{0};          // its DiagItem
   uint32_t t_diag_request_{0};
   uint32_t t_diag_done_{0};
+  uint32_t bus_awake_since_{0};       // heater frames resumed after a silence
+  // ── TEST: read-only identifier scan ──
+  void handle_did_scan_(uint32_t now);
+  void handle_did_scan_frame_(const twai_message_t &msg);
+  void did_scan_finish_(const uint8_t *data, uint16_t len);
+  bool     did_scan_on_{false};
+  uint16_t did_lo_{0xFD00}, did_hi_{0xFEFF};
+  uint32_t did_next_{0};
+  uint16_t did_cur_{0};
+  bool     did_waiting_{false};
+  uint32_t t_did_req_{0}, t_did_rx_{0}, t_did_done_{0}, t_did_wake_{0}, did_idle_since_{0};
+  uint32_t did_hits_{0};
+  uint8_t  did_timeouts_{0}, did_fc_retry_{0}, did_seq_{0};
+  uint16_t did_len_{0}, did_exp_{0};
+  uint8_t  did_buf_[512];
   // ISO-TP reassembly
   uint8_t  diag_buf_[DIAG_BUF_SIZE];
   uint16_t diag_len_{0};

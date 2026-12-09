@@ -1,0 +1,754 @@
+# =============================================================================
+#  Espar CAN — van config, Waveshare ESP32-S3-RS485-CAN, Airtronic D2 24 V
+#
+#  One firmware for both cases:
+#    EasyStart Pro plugged in  → the board only listens (heater state, what the
+#                                Pro asks for) and can wake the bus to refresh
+#                                (switch "Probe heartbeat", used by the HA script).
+#    EasyStart Pro unplugged   → the climate entity "Chauffage" controls the heater
+#                                (Off / Heat + setpoint / Fan).
+#  HA control is OFF at boot (switch "Commande HA autorisée") and switches
+#  itself off as soon as the board sees the Pro on the bus: while off, every
+#  request is refused and nothing is sent. When on, before taking control the
+#  board wakes the bus and listens 1.5 s: if a Pro answers, refused (and off).
+#  If a Pro is plugged back in while the board is in control, the board goes
+#  quiet at once and the Pro is in charge again. 30 s after Off (heater idle) the board goes back to
+#  listening and the bus can sleep.
+#
+#  Wi-Fi / HA safety: the board never reboots on its own because of a lost
+#  connection (that would leave the heater without a controller). If HA has
+#  been unreachable for ${failsafe_delay} while the board is heating, the
+#  setpoint drops to ${frost_temp} °C (frost protection: the heater pauses unless
+#  the van gets that cold); FAN is switched off. When HA is back, the previous
+#  setpoint is restored after 30 s ("Hors-gel auto" shows it in HA meanwhile).
+#
+#  Same node name as the probe / heater configs (same OTA target, same HA device).
+#  CAN TX GPIO15, RX GPIO16, 500 kbps, board 120R jumper on NC (harness terminated).
+# =============================================================================
+
+substitutions:
+  failsafe_delay: 60min        # without HA before frost protection
+  failsafe_delay_ms: "3600000"
+  frost_temp: "8.0"            # frost-protection setpoint, °C
+
+esphome:
+  name: espar-heater-s3
+  friendly_name: Espar CAN Probe   # keeps the HA device and entity IDs
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          // Log every frame (tag "csv", SavvyCAN layout, like the capture firmware)
+          // and decode the Pro's command and the heater's state.
+          id(espar).add_on_frame_callback([](uint32_t can_id, bool ext, const uint8_t *d, uint8_t len) {
+            char data[3 * 8 + 1];
+            size_t n = 0;
+            for (uint8_t i = 0; i < len; i++) n += snprintf(data + n, sizeof(data) - n, "%02X,", d[i]);
+            data[n] = '\0';
+            ESP_LOGI("csv", "%llu,%08X,%s,Rx,0,%u,%s", (unsigned long long) esp_timer_get_time(),
+                     (unsigned) can_id, ext ? "true" : "false", (unsigned) len, data);
+            id(frames_total)++;
+            id(frames_window)++;
+            if (ext) return;
+
+            if (can_id == 0x2C4 && len >= 3) {
+              const uint8_t d1 = d[0], d2 = d[1], d3 = d[2];
+              const char *state;
+              switch (d1) {
+                case 0x01: state = "Stopping"; break;
+                case 0x02: state = "Startup"; break;
+                case 0x03: state = (d2 & 0x08) && d3 == 0 ? "Cooldown" : "Idle"; break;
+                case 0x08: state = "Init"; break;
+                case 0x09: state = "Heating"; break;
+                case 0x0B: state = "FAULT"; break;
+                case 0x21: state = "Fan"; break;
+                default: state = "Unknown"; break;
+              }
+              char st[32];
+              snprintf(st, sizeof(st), "%s (D1=%02X)", state, d1);
+              std::string fault;
+              if (d3 == 0) {
+                fault = "OK";
+              } else {
+                if (d3 & 0x20) fault += "Flame loss / fuel starvation; ";
+                if (d3 & 0x40) fault += "Overtemperature / exhaust blocked; ";
+                if (d3 & 0x04) fault += "Power-up lock; ";
+                if (d3 & ~0x64) fault += "Unknown bits; ";
+                char raw[16];
+                snprintf(raw, sizeof(raw), "D3=0x%02X", d3);
+                fault += raw;
+              }
+              if (id(heater_state).state != st) id(heater_state).publish_state(st);
+              if (id(heater_fault).state != fault) id(heater_fault).publish_state(fault);
+              if (len >= 6) {
+                const uint16_t t = d[4] | (d[5] << 8);
+                const float t_c = t != 0xFFFE ? t / 10.0f - 50.0f : NAN;
+                if (!(std::isnan(t_c) && std::isnan(id(heater_temp).state)) && t_c != id(heater_temp).state)
+                  id(heater_temp).publish_state(t_c);
+              }
+            } else if (can_id == 0x54 && len >= 6) {
+              // What the EasyStart Pro asks for (the board never receives its own frames)
+              const uint16_t sp = d[2] | (d[3] << 8);
+              const uint16_t room = d[4] | (d[5] << 8);
+              char cmd[40];
+              if (d[0] == 0x00 && d[1] == 0x00) snprintf(cmd, sizeof(cmd), "Off");
+              else if (d[0] == 0x01 && d[1] == 0x02) snprintf(cmd, sizeof(cmd), "Fan");
+              else if (d[0] == 0x01 && d[1] == 0x05 && sp != 0xFFFE) snprintf(cmd, sizeof(cmd), "Heat %.1f C", sp / 10.0f);
+              else snprintf(cmd, sizeof(cmd), "Unknown %02X %02X", d[0], d[1]);
+              if (id(pro_command).state != cmd) id(pro_command).publish_state(cmd);
+              const float sp_c = (d[1] == 0x05 && sp != 0xFFFE) ? sp / 10.0f : NAN;
+              const float room_c = room != 0xFFFE ? room / 10.0f - 50.0f : NAN;
+              if (!(std::isnan(sp_c) && std::isnan(id(pro_setpoint).state)) && sp_c != id(pro_setpoint).state)
+                id(pro_setpoint).publish_state(sp_c);
+              if (!(std::isnan(room_c) && std::isnan(id(pro_room_temp).state)) && room_c != id(pro_room_temp).state)
+                id(pro_room_temp).publish_state(room_c);
+            }
+          });
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+  logs:
+    sensor: WARN
+    text_sensor: WARN
+    climate: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # Default 15 min: a reboot while heating would leave the heater without a
+  # controller. The frost-protection failsafe below handles a lost HA instead.
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s   # same reason as api.reboot_timeout
+  ap:
+    ssid: "Espar-Capture"
+    password: !secret fallback_hotspot_password
+
+captive_portal:
+
+# Real time for the "Test : envoyer l'heure" button
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Zurich
+
+web_server:
+  port: 80
+
+safe_mode:
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [espar_can]
+
+espar_can:
+  id: espar
+  name: "Chauffage"
+  can_tx_pin: 15
+  can_rx_pin: 16
+  auto_standby: true
+  # The heater regulates on its own sensor (intake air read over UDS, read-only)
+  room_sensor: heater
+  # "Durée de chauffe" below sets it at run time; default = infinite
+  max_run_time: 0min
+  visual:
+    min_temperature: 8
+    max_temperature: 35
+    temperature_step:
+      target_temperature: 1
+      current_temperature: 0.1
+  control_status:
+    name: "Commande HA"
+    icon: mdi:remote
+    filters:
+      - map:
+          - "Disabled -> Désactivée"
+          - "Disabled - remote seen -> Désactivée : télécommande détectée"
+          - "Listening -> Prête (télécommande débranchée ?)"
+          - "Checking -> Vérification télécommande…"
+          - "In control -> Commande par HA"
+          - "Test: forced FAN -> TEST : ventilation forcée"
+          - "Test: clone -> TEST : clone de la télécommande (Off)"
+          - "Test: clone + FAN -> TEST : clone de la télécommande + ventilation"
+  fault_text:
+    name: "Commande HA alerte"
+    icon: mdi:alert-circle-outline
+  # Read only while the board is in control (nothing is sent in standby)
+  # Read-only questions to the heater (UDS 0x22/0x19 on 0x7A0). in_standby: also
+  # while the Pro is in charge, only while the bus is awake (never wakes it).
+  diagnostics:
+    update_interval: 10s
+    in_standby: true
+    flame_temperature:
+      name: "Température capteur de flamme"
+    flame_detected:
+      name: "Flamme"
+    combustion_phase:
+      name: "Phase chauffage"
+    supply_voltage:
+      name: "Tension chauffage"
+    fault_memory:
+      name: "Mémoire défauts"
+    fuel_pump_frequency:
+      name: "Pompe gasoil"
+    fuel_rate:
+      name: "Consommation gasoil"
+    fuel_total:
+      name: "Gasoil consommé (total)"
+    glow_plug:
+      name: "Bougie"
+    glow_plug_power:
+      name: "Puissance bougie"
+    blower_level:
+      name: "Ventilateur chauffage"
+    power_demand:
+      name: "Puissance demandée"
+    burn_time:
+      name: "Durée de flamme"
+    intake_temperature:
+      name: "Température air aspiré"
+    control_unit_temperature:
+      name: "Température boîtier chauffage"
+    heater_setpoint:
+      name: "Consigne vue par le chauffage"
+    heater_temperature:
+      name: "Température vue par le chauffage"
+    air_pressure:
+      name: "Pression air"
+    operating_hours:
+      name: "Heures de fonctionnement"
+    start_stop_count:
+      name: "Nombre de démarrages"
+    software_version:
+      name: "Version logiciel chauffage"
+    part_number:
+      name: "Référence chauffage"
+
+# Run time, like the Pro's duration. "Infini" = no limit (default).
+select:
+  - platform: template
+    id: run_time
+    name: "Durée de chauffe"
+    icon: mdi:timer-outline
+    optimistic: true
+    restore_value: true
+    initial_option: "Infini"
+    options:
+      - "Infini"
+      - "30 min"
+      - "1 h"
+      - "1 h 30"
+      - "2 h"
+      - "3 h"
+      - "4 h"
+      - "6 h"
+      - "8 h"
+      - "12 h"
+    on_value:
+      - lambda: |-
+          static const float minutes[] = {0, 30, 60, 90, 120, 180, 240, 360, 480, 720};
+          id(espar).set_max_run_time_minutes(i < sizeof(minutes) / sizeof(minutes[0]) ? minutes[i] : 0);
+
+# Wake the bus without controlling anything (HA script "Chauffage – actualiser").
+# Switches itself off after 2 min.
+switch:
+  # TEST ONLY, READ-ONLY: read every heater data identifier between the two numbers
+  # below (UDS 0x22) and log the answers (tag didscan). Writes nothing.
+  - platform: template
+    name: "Test lecture config"
+    icon: mdi:database-search
+    entity_category: config
+    lambda: return id(espar).get_did_scan();
+    turn_on_action:
+      - lambda: id(espar).set_did_scan(true);
+    turn_off_action:
+      - lambda: id(espar).set_did_scan(false);
+  # HA control allowed. Off at boot; turns itself off when the Pro is seen.
+  - platform: template
+    name: "Commande HA autorisée"
+    icon: mdi:remote-off
+    lambda: return id(espar).get_control_enabled();
+    turn_on_action:
+      - lambda: id(espar).set_control_enabled(true);
+    turn_off_action:
+      - lambda: id(espar).set_control_enabled(false);
+  - platform: template
+    name: "Probe heartbeat"
+    icon: mdi:heart-pulse
+    lambda: return id(espar).get_wake_heartbeat();
+    turn_on_action:
+      - lambda: id(espar).set_wake_heartbeat(true);
+    turn_off_action:
+      - lambda: id(espar).set_wake_heartbeat(false);
+  # TEST ONLY: FAN even with the Pro plugged in (to see whether it still sends Off).
+  # Refused if the heater is not idle; never HEAT; ends by itself after 2 min.
+  - platform: template
+    name: "Test ventilation forcée"
+    icon: mdi:flask-outline
+    entity_category: config
+    lambda: return id(espar).get_force_fan_test();
+    turn_on_action:
+      - lambda: id(espar).set_force_fan_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_force_fan_test(false);
+  # TEST ONLY: the board, registered by the Pro as node 0x0E, commands FAN with
+  # the Pro's own messages (0x54–0x57) while showing itself as 0x60E (never 0x60D),
+  # no init burst, no 0x65. Ends after 60 s, or at once if the Pro restarts.
+  # Diagnostic reads while listening (the Pro in charge). Switch off while the Pro
+  # uses its own diagnostics or regroups, so both testers never talk at once.
+  - platform: template
+    name: "Lectures diagnostic en écoute"
+    icon: mdi:stethoscope
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    lambda: return id(espar).get_diagnostics_in_standby();
+    turn_on_action:
+      - lambda: id(espar).set_diagnostics_in_standby(true);
+    turn_off_action:
+      - lambda: id(espar).set_diagnostics_in_standby(false);
+  # TEST ONLY: the board does what the Pro does at power-up (Off, 0x65, its
+  # settings, again at the Pro's roll call), as node 0x0E. MISMATCH at the Pro's
+  # next power-up = the Pro counts it as an added control unit. Ends after 10 min.
+  # TEST ONLY (roles swapped): the board is "Pro n°1" (another Pro's identity),
+  # commanding Off; when the real Pro is plugged in, it calls the roll for 30 s.
+  # Records what the real Pro answers when it is not first. Ends after 10 min.
+  - platform: template
+    name: "Test : la carte = Pro n°1 (appel)"
+    icon: mdi:swap-horizontal
+    entity_category: config
+    lambda: return id(espar).get_pro1_test();
+    turn_on_action:
+      - lambda: id(espar).set_pro1_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_pro1_test(false);
+  - platform: template
+    name: "Test Pro n°2 : démarrage copié"
+    icon: mdi:flask-outline
+    entity_category: config
+    lambda: return id(espar).get_unit2_clone_test();
+    turn_on_action:
+      - lambda: id(espar).set_unit2_clone_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_unit2_clone_test(false);
+  - platform: template
+    name: "Test Pro n°2 : ventilation"
+    icon: mdi:flask-outline
+    entity_category: config
+    lambda: return id(espar).get_unit2_fan_test();
+    turn_on_action:
+      - lambda: id(espar).set_unit2_fan_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_unit2_fan_test(false);
+  # TEST ONLY: the board acts as an awake copy of the Pro (its identity, settings
+  # and room value), commanding Off, and keeps talking when the real Pro is
+  # plugged in, to record what the real one sends when it finds itself second.
+  # Add "Test ventilation forcée" for a clone that runs the fan. Ends after 10 min.
+  - platform: template
+    name: "Test clone télécommande"
+    icon: mdi:content-copy
+    entity_category: config
+    lambda: return id(espar).get_clone_test();
+    turn_on_action:
+      - lambda: id(espar).set_clone_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_clone_test(false);
+  # Clone identity: off = another Pro (the board's own number, 82 B6 09),
+  # on = exact copy of the Pro on this bus (45 73 04, its settings). Taken when
+  # the clone test starts.
+  - platform: template
+    name: "Clone : même numéro que ma télécommande"
+    icon: mdi:identifier
+    entity_category: config
+    lambda: return id(espar).get_clone_same_id();
+    turn_on_action:
+      - lambda: id(espar).set_clone_same_id(true);
+    turn_off_action:
+      - lambda: id(espar).set_clone_same_id(false);
+
+  # TEST ONLY: 0x63 D3 = 00 instead of 01 in the board's next init burst
+  # (set it before starting the clone test). OFF at boot.
+  - platform: template
+    name: "Test octet 0x63 = 00"
+    icon: mdi:numeric-0-box-outline
+    entity_category: config
+    lambda: return id(espar).get_d63_d3_zero();
+    turn_on_action:
+      - lambda: id(espar).set_d63_d3_zero(true);
+    turn_off_action:
+      - lambda: id(espar).set_d63_d3_zero(false);
+
+  # TEST ONLY: node scan — the board answers as every possible device number
+  # (NM frame on 0x600+N, D1 = N) between "Scan numéro min" and "Scan numéro max",
+  # never 0D (Pro) or 25 (heater). Sends no command. Ends by itself after 5 min.
+  - platform: template
+    name: "Test scan des numéros"
+    icon: mdi:magnify-scan
+    entity_category: config
+    lambda: return id(espar).get_node_scan();
+    turn_on_action:
+      - lambda: id(espar).set_node_scan(true);
+    turn_off_action:
+      - lambda: id(espar).set_node_scan(false);
+  # OFF: D3-D8 = 00; ON: D3-D8 = 44 73 05 20 70 00 (like the Pro's own frame)
+  - platform: template
+    name: "Scan : données comme la télécommande"
+    icon: mdi:content-copy
+    entity_category: config
+    lambda: return id(espar).get_node_scan_pro_data();
+    turn_on_action:
+      - lambda: id(espar).set_node_scan_pro_data(true);
+    turn_off_action:
+      - lambda: id(espar).set_node_scan_pro_data(false);
+
+  # Answer the Pro's roll call as unit 0x0E (the Pro registered the board as
+  # 0x0E on 2026-12-06; without an answer it shows MISMATCH at power-up).
+  # ON by default; turn it off only after a regroup without the board.
+  - platform: template
+    name: "Répondre à l'appel (0E)"
+    icon: mdi:hand-wave
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    lambda: return id(espar).get_auto_announce();
+    turn_on_action:
+      - lambda: id(espar).set_auto_announce(true);
+    turn_off_action:
+      - lambda: id(espar).set_auto_announce(false);
+
+  # TEST ONLY: FAN request on candidate unit-2 command IDs 0x58–0x5B, 6 s each.
+  # Needs the bus awake and the heater Idle; stops at once on anything unexpected.
+  - platform: template
+    name: "Test ordre unité 2"
+    icon: mdi:fan-alert
+    entity_category: config
+    lambda: return id(espar).get_cand_fan_test();
+    turn_on_action:
+      - lambda: id(espar).set_cand_fan_test(true);
+    turn_off_action:
+      - lambda: id(espar).set_cand_fan_test(false);
+
+number:
+  - platform: template
+    name: "Lecture config debut"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 0
+    max_value: 65535
+    step: 1
+    mode: box
+    lambda: return id(espar).get_did_scan_lo();
+    set_action:
+      - lambda: id(espar).set_did_scan_lo((uint16_t) x);
+  - platform: template
+    name: "Lecture config fin"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 0
+    max_value: 65535
+    step: 1
+    mode: box
+    lambda: return id(espar).get_did_scan_hi();
+    set_action:
+      - lambda: id(espar).set_did_scan_hi((uint16_t) x);
+  # First candidate ID for "Test ordre unité 2" (decimal; 88 = 0x58). The test takes
+  # the next 4 allowed IDs from it; command, settings, heater, NM and diag IDs are skipped.
+  - platform: template
+    name: "Test ordre : 1er numéro"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 1
+    max_value: 1535
+    step: 1
+    mode: box
+    lambda: return id(espar).get_cand_base();
+    set_action:
+      - lambda: id(espar).set_cand_base((uint32_t) x);
+  - platform: template
+    name: "Scan numéro min"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 1
+    max_value: 255
+    step: 1
+    mode: box
+    lambda: return id(espar).get_node_scan_lo();
+    set_action:
+      - lambda: id(espar).set_node_scan_lo((uint8_t) x);
+  # TEST ONLY: number used by "Probe heartbeat" / roll-call answers (0x600 + n).
+  - platform: template
+    name: "Numéro de présence"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 1
+    max_value: 31
+    step: 1
+    mode: box
+    update_interval: 2s
+    lambda: return id(espar).get_wake_node();
+    set_action:
+      - lambda: id(espar).set_wake_node((uint8_t) x);
+  - platform: template
+    name: "Scan numéro max"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 1
+    max_value: 255
+    step: 1
+    mode: box
+    lambda: return id(espar).get_node_scan_hi();
+    set_action:
+      - lambda: id(espar).set_node_scan_hi((uint8_t) x);
+
+button:
+  - platform: template
+    name: "Marker"
+    icon: mdi:map-marker
+    on_press:
+      - lambda: |-
+          id(mark_count)++;
+          ESP_LOGI("mark", "%llu,%u", (unsigned long long) esp_timer_get_time(), (unsigned) id(mark_count));
+  # TEST ONLY: send the real time as 0x10A (4 frames, 150 ms apart, like the Pro).
+  # Before the pairing (2026-12-01) the Pro ignored it; does it take it now?
+  - platform: template
+    name: "Test : envoyer l'heure"
+    icon: mdi:clock-outline
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                auto now = id(sntp_time).now();
+                if (!now.is_valid()) { ESP_LOGW("clock", "no SNTP time yet - not sent"); return; }
+                id(espar).send_clock_test((now.day_of_week + 5) % 7, now.hour, now.minute, now.second);
+            - delay: 150ms
+  # TEST ONLY (2026-12-08): timer 1 "fan 10 min, start in ~3 min" sent as 0x67 with a change
+  # counter. No 0x54. Does the Pro take settings from the bus and start the fan itself?
+  # Pro clock = Monday 00:00:00 at its last power-up (2026-12-06 20:52:52 CET = 1796586772).
+  - platform: template
+    name: "Test minuterie 1 (horloge Pro)"
+    icon: mdi:timer-play-outline
+    entity_category: config
+    on_press:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) { ESP_LOGW("timer", "no SNTP time yet - not sent"); id(tt_ok) = false; return; }
+          uint32_t pro = (uint32_t) ((now.timestamp - 1796586772LL) % 604800LL);   // seconds since Pro Monday 00:00
+          uint32_t tgt = ((pro + 180 + 59) / 60) * 60 % 604800;                    // >= 3 min ahead, full minute
+          id(tt_mask) = 1 << (tgt / 86400 + 1);
+          id(tt_h) = (tgt % 86400) / 3600;
+          id(tt_mi) = (tgt % 3600) / 60;
+          id(tt_cnt) = id(tt_cnt) % 3 + 1;
+          id(tt_ok) = true;
+          ESP_LOGW("timer", "Pro clock now: day %u %02u:%02u:%02u -> timer at day %u %02u:%02u",
+                   (unsigned) (pro / 86400), (unsigned) ((pro % 86400) / 3600), (unsigned) ((pro % 3600) / 60),
+                   (unsigned) (pro % 60), (unsigned) (tgt / 86400), (unsigned) id(tt_h), (unsigned) id(tt_mi));
+      - repeat:
+          count: 4
+          then:
+            - lambda: if (id(tt_ok)) id(espar).send_timer_test(id(tt_mask), id(tt_h), id(tt_mi), 10, true, id(tt_cnt));
+            - delay: 150ms
+  - platform: template
+    name: "Test heure + minuterie 1 (heure reelle)"
+    icon: mdi:timer-sync-outline
+    entity_category: config
+    on_press:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) { ESP_LOGW("timer", "no SNTP time yet - not sent"); id(tt_ok) = false; return; }
+          auto tgt = ESPTime::from_epoch_local(((now.timestamp + 180 + 59) / 60) * 60);
+          id(tt_mask) = 1 << ((tgt.day_of_week + 5) % 7 + 1);
+          id(tt_h) = tgt.hour;
+          id(tt_mi) = tgt.minute;
+          id(tt_cnt) = id(tt_cnt) % 3 + 1;
+          id(tt_ok) = true;
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                auto now = id(sntp_time).now();
+                if (id(tt_ok)) id(espar).send_clock_test((now.day_of_week + 5) % 7, now.hour, now.minute, now.second, true, id(tt_cnt));
+            - delay: 150ms
+      - delay: 1s
+      - repeat:
+          count: 4
+          then:
+            - lambda: if (id(tt_ok)) id(espar).send_timer_test(id(tt_mask), id(tt_h), id(tt_mi), 10, true, id(tt_cnt));
+            - delay: 150ms
+  - platform: template
+    name: "Test minuterie 1 : desactiver"
+    icon: mdi:timer-off-outline
+    entity_category: config
+    on_press:
+      - lambda: id(tt_cnt) = id(tt_cnt) % 3 + 1;
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_timer_test(id(tt_mask), id(tt_h), id(tt_mi), 10, false, id(tt_cnt));
+            - delay: 150ms
+  - platform: template
+    name: "Test : faire l'appel (30 s)"
+    icon: mdi:bullhorn
+    entity_category: config
+    on_press:
+      - lambda: id(espar).start_roll_call(30000);
+  - platform: restart
+    name: "Restart"
+    icon: mdi:restart
+
+globals:
+  - id: tt_mask
+    type: int
+    initial_value: '0x02'
+  - id: tt_h
+    type: int
+    initial_value: '7'
+  - id: tt_mi
+    type: int
+    initial_value: '0'
+  - id: tt_cnt
+    type: int
+    initial_value: '0'
+  - id: tt_ok
+    type: bool
+    initial_value: 'false'
+  - id: frames_total
+    type: uint32_t
+    initial_value: "0"
+  - id: frames_window
+    type: uint32_t
+    initial_value: "0"
+  - id: mark_count
+    type: uint32_t
+    initial_value: "0"
+  - id: ha_last_ok_ms      # last time HA was connected
+    type: uint32_t
+    initial_value: "0"
+  - id: ha_back_ms         # when HA came back
+    type: uint32_t
+    initial_value: "0"
+  - id: ha_was_ok
+    type: bool
+    initial_value: "false"
+  - id: frost_active       # frost protection set by the failsafe
+    type: bool
+    initial_value: "false"
+  - id: frost_saved        # setpoint to restore when HA is back (NAN = none)
+    type: float
+    initial_value: "NAN"
+
+interval:
+  # HA lost while heating → frost protection after ${failsafe_delay}; restored when HA is back
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            api.connected:
+          then:
+            - lambda: |-
+                const uint32_t now = millis();
+                if (!id(ha_was_ok)) { id(ha_was_ok) = true; id(ha_back_ms) = now; }
+                id(ha_last_ok_ms) = now;
+                if (!id(frost_active) || now - id(ha_back_ms) < 30000) return;
+                id(frost_active) = false;
+                id(frost_bs).publish_state(false);
+                auto *c = id(espar);
+                if (c->mode == climate::CLIMATE_MODE_HEAT && !std::isnan(id(frost_saved)) &&
+                    std::fabs(c->target_temperature - ${frost_temp}f) < 0.05f) {
+                  ESP_LOGW("failsafe", "HA back: setpoint restored to %.1f C", id(frost_saved));
+                  auto call = c->make_call();
+                  call.set_target_temperature(id(frost_saved));
+                  call.perform();
+                } else {
+                  ESP_LOGW("failsafe", "HA back: setpoint left as it is");
+                }
+                id(frost_saved) = NAN;
+          else:
+            - lambda: |-
+                const uint32_t now = millis();
+                id(ha_was_ok) = false;
+                if (id(frost_active) || now - id(ha_last_ok_ms) < ${failsafe_delay_ms}UL) return;
+                auto *c = id(espar);
+                if (c->mode == climate::CLIMATE_MODE_HEAT) {
+                  id(frost_saved) = c->target_temperature > ${frost_temp}f ? c->target_temperature : NAN;
+                  id(frost_active) = true;
+                  id(frost_bs).publish_state(true);
+                  ESP_LOGW("failsafe", "No HA for ${failsafe_delay} while heating: frost protection %.1f C (was %.1f C)",
+                           ${frost_temp}f, c->target_temperature);
+                  if (!std::isnan(id(frost_saved))) {
+                    auto call = c->make_call();
+                    call.set_target_temperature(${frost_temp}f);
+                    call.perform();
+                  }
+                } else if (c->mode == climate::CLIMATE_MODE_FAN_ONLY) {
+                  ESP_LOGW("failsafe", "No HA for ${failsafe_delay} while in FAN: switching off");
+                  auto call = c->make_call();
+                  call.set_mode(climate::CLIMATE_MODE_OFF);
+                  call.perform();
+                }
+  - interval: 10s
+    then:
+      - lambda: |-
+          ESP_LOGI("stats", "%.1f frames/s, %u frames total", id(frames_window) / 10.0f, (unsigned) id(frames_total));
+          id(frames_window) = 0;
+
+binary_sensor:
+  - platform: template
+    id: frost_bs
+    name: "Hors-gel auto"
+    icon: mdi:snowflake-thermometer
+    lambda: return id(frost_active);
+
+text_sensor:
+  - platform: template
+    id: heater_state
+    name: "Heater state"
+  - platform: template
+    id: heater_fault
+    name: "Heater fault"
+  - platform: template
+    id: pro_command
+    name: "Controller command"
+
+sensor:
+  - platform: template
+    id: pro_setpoint
+    name: "Controller setpoint"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    id: pro_room_temp
+    name: "Controller room temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    id: heater_temp
+    name: "Heater regulating temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    name: "CAN frames total"
+    lambda: return id(frames_total);
+    accuracy_decimals: 0
+    update_interval: 10s
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s

@@ -1,0 +1,545 @@
+# =============================================================================
+#  Espar CAN probe — Waveshare ESP32-S3-RS485-CAN
+#
+#  Same logger as espar-capture-waveshare-s3.yaml (one "csv" line per frame,
+#  Marker button, passive decode), but the TWAI controller runs in NORMAL mode
+#  so the board can send ONE kind of frame: a controller heartbeat
+#  (0x600 + address, D1 = address), to find out how a second EasyStart Pro
+#  announces itself. It never sends 0x54-0x57, 0x5C-0x6D, 0x10A or any
+#  diagnostic frame, so it can never ask the heater to heat.
+#
+#  Everything is OFF at boot: until you press a probe control on the web page
+#  the board only listens (and ACKs frames, like any node in NORMAL mode).
+#
+#  Web page controls:
+#    Probe address       0x01-0x7F, default 0x0E -> heartbeat on 0x60E, D1=0E
+#                        (the real Pro is 0x0D -> 0x60D, D1=0D)
+#    Probe identity      last byte of the 24-bit identity (Pro: 44 73 04)
+#    Probe heartbeat     ON = send the heartbeat every 100 ms (like the Pro)
+#    Probe announce      send 80 heartbeats ~3 ms apart, like the Pro does
+#                        right after power-up
+#    Send clock          send 0x10A (controller clock) 4 times with the real
+#                        time (SNTP), like the Pro's init burst: does the
+#                        real Pro pick up a clock sent by another unit?
+#    Probe FAN scan      send the Pro's FAN command (01 02 FE FF A8 02 00 00)
+#                        on a list of candidate "second controller" IDs,
+#                        6 s each, and stop as soon as the heater reports Fan
+#                        (0x2C4 D1 = 0x21). FAN only: no flame, ever.
+#    FAN command         ON = act as THE controller with the real Pro
+#                        unplugged: 0x54 FAN (01 02 FE FF A8 02 00 00) +
+#                        0x55-0x57 every 200 ms, heartbeat forced ON.
+#                        OFF = 0x54 Off for 2 s, then silence. Refused (and
+#                        switched off) as soon as a 0x54 from the real Pro
+#                        is seen. FAN only: there is no HEAT command here.
+#  Frames the board sends are logged too, with Dir=Tx.
+# =============================================================================
+
+substitutions:
+  name: espar-heater-s3   # same name as the heater firmware: same mDNS name / OTA target
+  can_bit_rate: 500kbps
+
+esphome:
+  name: ${name}
+  friendly_name: Espar CAN Probe
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  # Native USB of the ESP32-S3 (GPIO19/20) — serial console on the USB-C port.
+  hardware_uart: USB_SERIAL_JTAG
+  logs:
+    # One line per frame on the "csv" tag; keep the rest of the log quiet.
+    canbus: INFO
+    esp32_can: INFO
+    sensor: WARN
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Fallback hotspot: join it with the laptop in the vehicle, then
+  # `esphome logs` reaches the board at 192.168.4.1 (board powered from 24 V,
+  # no USB cable needed).
+  ap:
+    ssid: "Espar-Capture"
+    password: !secret fallback_hotspot_password
+
+captive_portal:
+
+# Real time for the "Send clock" test (the Pro forgets its clock on every
+# power cut and restarts at Monday 00:00).
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Zurich
+
+# Web page on the board's IP (or 192.168.4.1 on the hotspot): lets you press
+# the "Marker" button from a phone during a capture.
+web_server:
+  port: 80
+
+# Marker: press it right when you do something on the EasyStart Pro. It writes
+# a "mark" line with the same clock as the frames, so the capture shows exactly
+# where each action happened (tools/esphome_log_to_csv.py saves them aside as "repères").
+button:
+  - platform: template
+    name: "Marker"
+    icon: mdi:map-marker
+    on_press:
+      - lambda: |-
+          id(mark_count)++;
+          ESP_LOGI("mark", "%llu,%u", (unsigned long long) esp_timer_get_time(),
+                   (unsigned) id(mark_count));
+  - platform: template
+    name: "Probe announce burst"
+    icon: mdi:bullhorn
+    on_press:
+      - repeat:
+          count: 80
+          then:
+            - lambda: |-
+                const uint8_t addr = (uint8_t) id(probe_address).state;
+                const uint8_t idb = (uint8_t) id(probe_identity).state;
+                // Never impersonate the real Pro (0x0D) or the heater (0x25)
+                if (addr == 0x0D || addr == 0x25) { ESP_LOGW("probe", "address 0x%02X refused", addr); return; }
+                std::vector<uint8_t> d = {addr, 0x10, 0x44, 0x73, idb, 0x20, 0x70, 0x00};
+                const uint32_t cid = 0x600 + addr;
+                if (id(can_bus).send_data(cid, false, d) != canbus::ERROR_OK) id(tx_errors)++;
+                ESP_LOGI("csv", "%llu,%08X,false,Tx,0,8,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,",
+                         (unsigned long long) esp_timer_get_time(), (unsigned) cid,
+                         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+            - delay: 3ms
+  - platform: template
+    id: send_clock_btn
+    name: "Send clock"
+    icon: mdi:clock-outline
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                auto now = id(sntp_time).now();
+                uint8_t wd = 2, h = 12, mi = 34, se = 0;   // fallback: Wed 12:34 if no SNTP
+                if (now.is_valid()) {
+                  wd = (now.day_of_week + 5) % 7;           // ESPHome Sun=1 -> Mon=0
+                  h = now.hour; mi = now.minute; se = now.second;
+                }
+                // Same layout as the Pro's 0x10A (e.g. 10 00 01 20 10 01 = Mon 00:00:01)
+                std::vector<uint8_t> d = {(uint8_t) (0x10 | (wd & 0x07)), (uint8_t) (mi << 2), se,
+                                          (uint8_t) (0x20 | (h & 0x1F)), 0x10, 0x01};
+                if (id(can_bus).send_data(0x10A, false, d) != canbus::ERROR_OK) id(tx_errors)++;
+                ESP_LOGI("csv", "%llu,0000010A,false,Tx,0,6,%02X,%02X,%02X,%02X,%02X,%02X,",
+                         (unsigned long long) esp_timer_get_time(), d[0], d[1], d[2], d[3], d[4], d[5]);
+                ESP_LOGW("probe", "clock sent: day %u %02u:%02u:%02u%s", wd, h, mi, se,
+                         now.is_valid() ? "" : " (no SNTP, fallback)");
+            - delay: 150ms
+  - platform: template
+    name: "Probe FAN scan start"
+    icon: mdi:magnify-scan
+    on_press:
+      - lambda: |-
+          // Only from a fully stopped heater (0x2C4 D1 = 03 Idle): never while
+          // it heats, starts, cools down or is in fault.
+          if (id(heater_d1) != 0x03 || id(heater_state).state.find("Idle") == std::string::npos) {
+            ESP_LOGW("probe", "FAN scan refused: heater not Idle (%s)", id(heater_state).state.c_str());
+            return;
+          }
+          id(scan_idx) = 0;
+          id(scan_t0) = millis();
+          ESP_LOGW("probe", "FAN scan started");
+  - platform: template
+    name: "Probe FAN scan stop"
+    icon: mdi:stop-circle-outline
+    on_press:
+      - lambda: |-
+          id(scan_idx) = -1;
+          ESP_LOGW("probe", "FAN scan stopped by hand");
+
+globals:
+  - id: frames_total
+    type: uint32_t
+    initial_value: "0"
+  - id: frames_window
+    type: uint32_t
+    initial_value: "0"
+  - id: mark_count
+    type: uint32_t
+    initial_value: "0"
+  - id: tx_errors
+    type: uint32_t
+    initial_value: "0"
+  - id: scan_idx          # -1 = scan not running
+    type: int
+    initial_value: "-1"
+  - id: scan_t0
+    type: uint32_t
+    initial_value: "0"
+  - id: heater_d1
+    type: uint8_t
+    initial_value: "0"
+  - id: last_rx_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: pro_54_ms          # last 0x54 received from the real Pro
+    type: uint32_t
+    initial_value: "0"
+  - id: off_until_ms       # send 0x54 Off until this time after FAN OFF
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  - id: auto_clock_script
+    mode: single
+    then:
+      - delay: 500ms
+      - logger.log:
+          level: WARN
+          tag: probe
+          format: "Pro boot clock seen -> sending our clock"
+      - button.press: send_clock_btn
+
+number:
+  - platform: template
+    id: probe_address
+    name: "Probe address"
+    icon: mdi:numeric
+    min_value: 1
+    max_value: 127
+    step: 1
+    initial_value: 14     # 0x0E -> heartbeat on 0x60E
+    optimistic: true
+    restore_value: true
+    mode: box
+  - platform: template
+    id: probe_identity
+    name: "Probe identity last byte"
+    icon: mdi:identifier
+    min_value: 0
+    max_value: 255
+    step: 1
+    initial_value: 5      # 44 73 05 (the real Pro is 44 73 04)
+    optimistic: true
+    restore_value: true
+    mode: box
+
+switch:
+  # Auto clock: as soon as the real Pro sends its init-burst clock with
+  # "Monday 00:00" (= it just booted and lost its time), wait 0.5 s and press
+  # "Send clock" automatically.
+  - platform: template
+    id: fan_cmd
+    name: "FAN command (Pro unplugged)"
+    icon: mdi:fan
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lambda: |-
+          if (id(pro_54_ms) != 0 && millis() - id(pro_54_ms) < 3000) {
+            ESP_LOGW("probe", "FAN refused: the real Pro is talking (unplug it first)");
+            id(fan_cmd).turn_off();
+            return;
+          }
+          ESP_LOGW("probe", "FAN command ON");
+          id(probe_heartbeat).turn_on();
+    on_turn_off:
+      - lambda: |-
+          ESP_LOGW("probe", "FAN command OFF -> 0x54 Off for 2 s");
+          id(off_until_ms) = millis() + 2000;
+  - platform: template
+    id: early_clock
+    name: "Early clock"
+    icon: mdi:clock-fast
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    id: auto_clock
+    name: "Auto clock"
+    icon: mdi:clock-start
+    optimistic: true
+    restore_mode: ALWAYS_ON   # harmless (clock frame only), on by default
+  - platform: template
+    id: probe_heartbeat
+    name: "Probe heartbeat"
+    icon: mdi:heart-pulse
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+canbus:
+  - platform: esp32_can
+    id: can_bus
+    tx_pin: GPIO15
+    rx_pin: GPIO16
+    can_id: 0            # required by ESPHome; the probe sends with explicit IDs
+    bit_rate: ${can_bit_rate}
+    mode: NORMAL
+    # The EasyStart Pro sends its init burst (18 frames) about 3.5 ms apart.
+    # The default RX queue overflowed while every frame is logged, so 7 of
+    # the 18 init frames were lost on the first D2 24 V capture.
+    rx_queue_len: 64
+    on_frame:
+      # can_id_mask 0 = accept every standard (11-bit) frame
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              char data[3 * 8 + 1];
+              size_t n = 0;
+              for (uint8_t b : x) n += snprintf(data + n, sizeof(data) - n, "%02X,", b);
+              data[n] = '\0';
+              ESP_LOGI("csv", "%llu,%08X,false,Rx,0,%u,%s",
+                       (unsigned long long) esp_timer_get_time(), (unsigned) can_id,
+                       (unsigned) x.size(), data);
+              id(frames_total)++;
+              id(frames_window)++;
+      # Early clock: the Pro's first heartbeat after a silent bus (> 3 s) comes
+      # ~2 s BEFORE its init burst. Send our clock right then, in case the Pro
+      # only listens for a clock before sending its own.
+      - can_id: 0x60D
+        then:
+          - lambda: |-
+              const uint32_t now = millis();
+              const bool fresh = id(last_rx_ms) == 0 || now - id(last_rx_ms) > 3000;
+              id(last_rx_ms) = now;
+              if (fresh && id(early_clock).state) {
+                ESP_LOGW("probe", "Pro woke up (first 0x60D after silence) -> early clock");
+                id(send_clock_btn).press();
+              }
+      # Live heater state / fault from 0x2C4 (passive decode, see
+      # docs/protocol-reference.md). Fault codes stored in the heater's memory
+      # need a diagnostic request and are not available in listen-only mode.
+      - can_id: 0x2C4
+        then:
+          - lambda: |-
+              if (x.size() < 3) return;
+              const uint8_t d1 = x[0], d2 = x[1], d3 = x[2];
+              id(heater_d1) = d1;
+              const char *state;
+              switch (d1) {
+                case 0x01: state = "Stopping"; break;
+                case 0x02: state = "Startup"; break;
+                case 0x03: state = (d2 & 0x08) && d3 == 0 ? "Cooldown" : "Idle"; break;
+                case 0x08: state = "Init"; break;
+                case 0x09: state = "Heating"; break;
+                case 0x0B: state = "FAULT"; break;
+                case 0x21: state = "Fan"; break;
+                default: state = "Unknown"; break;
+              }
+              char st[32];
+              snprintf(st, sizeof(st), "%s (D1=%02X)", state, d1);
+              std::string fault;
+              if (d3 == 0) {
+                fault = "OK";
+              } else {
+                if (d3 & 0x20) fault += "Flame loss / fuel starvation; ";
+                if (d3 & 0x40) fault += "Overtemperature / exhaust blocked; ";
+                if (d3 & 0x04) fault += "Power-up lock; ";
+                if (d3 & ~0x64) fault += "Unknown bits; ";
+                char raw[16];
+                snprintf(raw, sizeof(raw), "D3=0x%02X", d3);
+                fault += raw;
+              }
+              if (id(heater_state).state != st) {
+                ESP_LOGW("heater", "state %s", st);
+                id(heater_state).publish_state(st);
+              }
+              if (x.size() >= 6) {
+                const uint16_t t = x[4] | (x[5] << 8);
+                const float t_c = t != 0xFFFE ? t / 10.0f - 50.0f : NAN;
+                if (!(std::isnan(t_c) && std::isnan(id(heater_temp).state)) && t_c != id(heater_temp).state)
+                  id(heater_temp).publish_state(t_c);
+              }
+              if (id(heater_fault).state != fault) {
+                ESP_LOGW("heater", "fault %s", fault.c_str());
+                id(heater_fault).publish_state(fault);
+              }
+      # What the controller (EasyStart Pro) asks for: 0x54 mode, setpoint and
+      # the room temperature it sends. Passive decode, logged on change.
+      - can_id: 0x54
+        then:
+          - lambda: |-
+              id(pro_54_ms) = millis() | 1;
+              if (id(fan_cmd).state) {
+                ESP_LOGW("probe", "real Pro seen on 0x54 -> FAN command switched OFF");
+                id(fan_cmd).turn_off();
+              }
+              if (x.size() < 6) return;
+              const uint16_t sp = x[2] | (x[3] << 8);
+              const uint16_t room = x[4] | (x[5] << 8);
+              char cmd[40];
+              if (x[0] == 0x00 && x[1] == 0x00) snprintf(cmd, sizeof(cmd), "Off");
+              else if (x[0] == 0x01 && x[1] == 0x02) snprintf(cmd, sizeof(cmd), "Fan");
+              else if (x[0] == 0x01 && x[1] == 0x05 && sp != 0xFFFE)
+                snprintf(cmd, sizeof(cmd), "Heat %.1f C", sp / 10.0f);
+              else snprintf(cmd, sizeof(cmd), "Unknown %02X %02X", x[0], x[1]);
+              if (id(pro_command).state != cmd) {
+                ESP_LOGW("pro", "command %s", cmd);
+                id(pro_command).publish_state(cmd);
+              }
+              const float sp_c = (x[1] == 0x05 && sp != 0xFFFE) ? sp / 10.0f : NAN;
+              const float room_c = room != 0xFFFE ? room / 10.0f - 50.0f : NAN;
+              if (!(std::isnan(sp_c) && std::isnan(id(pro_setpoint).state)) && sp_c != id(pro_setpoint).state)
+                id(pro_setpoint).publish_state(sp_c);
+              if (!(std::isnan(room_c) && std::isnan(id(pro_room_temp).state)) && room_c != id(pro_room_temp).state)
+                id(pro_room_temp).publish_state(room_c);
+      # Real Pro's clock (init burst). Monday 00:00 = it just booted.
+      - can_id: 0x10A
+        then:
+          - if:
+              condition:
+                lambda: |-
+                  return id(auto_clock).state && x.size() >= 4 &&
+                         (x[0] & 0x07) == 0 && (x[1] >> 2) == 0 && (x[3] & 0x1F) == 0;
+              then:
+                - script.execute: auto_clock_script
+      # Extended (29-bit) frames: not expected on this heater, logged if seen
+      - can_id: 0
+        can_id_mask: 0
+        use_extended_id: true
+        then:
+          - lambda: |-
+              char data[3 * 8 + 1];
+              size_t n = 0;
+              for (uint8_t b : x) n += snprintf(data + n, sizeof(data) - n, "%02X,", b);
+              data[n] = '\0';
+              ESP_LOGI("csv", "%llu,%08X,true,Rx,0,%u,%s",
+                       (unsigned long long) esp_timer_get_time(), (unsigned) can_id,
+                       (unsigned) x.size(), data);
+              id(frames_total)++;
+              id(frames_window)++;
+
+interval:
+  # Probe heartbeat, 100 ms like the real Pro's 0x60D
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            switch.is_on: probe_heartbeat
+          then:
+            - lambda: |-
+                const uint8_t addr = (uint8_t) id(probe_address).state;
+                const uint8_t idb = (uint8_t) id(probe_identity).state;
+                // Never impersonate the real Pro (0x0D) or the heater (0x25)
+                if (addr == 0x0D || addr == 0x25) { ESP_LOGW("probe", "address 0x%02X refused", addr); return; }
+                std::vector<uint8_t> d = {addr, 0x10, 0x44, 0x73, idb, 0x20, 0x70, 0x00};
+                const uint32_t cid = 0x600 + addr;
+                if (id(can_bus).send_data(cid, false, d) != canbus::ERROR_OK) id(tx_errors)++;
+                ESP_LOGI("csv", "%llu,%08X,false,Tx,0,8,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,",
+                         (unsigned long long) esp_timer_get_time(), (unsigned) cid,
+                         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+
+  # FAN command as the only controller (real Pro unplugged)
+  - interval: 200ms
+    then:
+      - lambda: |-
+          const bool fan = id(fan_cmd).state;
+          const bool off = !fan && id(off_until_ms) != 0 && (int32_t) (id(off_until_ms) - millis()) > 0;
+          if (!fan && !off) return;
+          std::vector<uint8_t> c = fan ? std::vector<uint8_t>{0x01, 0x02, 0xFE, 0xFF, 0xA8, 0x02, 0x00, 0x00}
+                                       : std::vector<uint8_t>{0x00, 0x00, 0xFE, 0xFF, 0xA8, 0x02, 0x00, 0x00};
+          const std::vector<uint8_t> k = {0x10, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          const std::vector<uint8_t> e = {0x00, 0x00, 0xFE, 0xFF, 0xFE, 0xFF, 0x00, 0x00};
+          const uint32_t ids[4] = {0x54, 0x55, 0x56, 0x57};
+          const std::vector<uint8_t> *d[4] = {&c, &k, &k, &e};
+          for (int j = 0; j < 4; j++) {
+            if (id(can_bus).send_data(ids[j], false, *d[j]) != canbus::ERROR_OK) id(tx_errors)++;
+            const auto &v = *d[j];
+            ESP_LOGI("csv", "%llu,%08X,false,Tx,0,8,%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X,",
+                     (unsigned long long) esp_timer_get_time(), (unsigned) ids[j],
+                     v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+          }
+
+  # FAN scan: FAN command on candidate IDs, 6 s each, stop on heater Fan.
+  # Candidate list = guesses for a second controller's command ID (see
+  # CLAUDE notes). Never 0x54-0x57 (the real Pro's), never 0x5C-0x6D / 0x10A
+  # (init), never 0x600-0x7FF (network management / diagnostics).
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static const uint16_t ids[] = {0x074, 0x050, 0x051, 0x052, 0x053, 0x058, 0x059,
+                                         0x05A, 0x05B, 0x044, 0x034, 0x084, 0x094, 0x0A4,
+                                         0x0B4, 0x154, 0x254, 0x354, 0x454, 0x554, 0x2B4, 0x2D4};
+          static const int n = sizeof(ids) / sizeof(ids[0]);
+          int i = id(scan_idx);
+          if (i < 0) return;
+          if (id(heater_d1) != 0x21 && id(heater_d1) != 0x03 && id(heater_d1) != 0x00) {
+            ESP_LOGW("probe", "heater left Idle (D1=%02X) -> scan stopped", id(heater_d1));
+            id(scan_idx) = -1;
+            return;
+          }
+          if (id(heater_d1) == 0x21) {
+            ESP_LOGW("probe", "HEATER IN FAN while sending on 0x%03X -> scan stopped", ids[i]);
+            id(scan_idx) = -1;
+            return;
+          }
+          if (millis() - id(scan_t0) > 6000) {
+            i++;
+            id(scan_t0) = millis();
+            if (i >= n) { ESP_LOGW("probe", "FAN scan finished, no reaction"); id(scan_idx) = -1; return; }
+            id(scan_idx) = i;
+          }
+          if (millis() - id(scan_t0) < 100) ESP_LOGW("probe", "FAN scan: trying 0x%03X (%d/%d)", ids[i], i + 1, n);
+          std::vector<uint8_t> d = {0x01, 0x02, 0xFE, 0xFF, 0xA8, 0x02, 0x00, 0x00};
+          if (id(can_bus).send_data(ids[i], false, d) != canbus::ERROR_OK) id(tx_errors)++;
+          ESP_LOGI("csv", "%llu,%08X,false,Tx,0,8,01,02,FE,FF,A8,02,00,00,",
+                   (unsigned long long) esp_timer_get_time(), (unsigned) ids[i]);
+
+  # Heartbeat line: frames per second. 0 fr/s with the heater powered means
+  # wrong wiring (H/L swapped, no ground bridge) or wrong bit rate.
+  - interval: 10s
+    then:
+      - lambda: |-
+          ESP_LOGI("stats", "%.1f frames/s, %u frames total, %u tx errors",
+                   id(frames_window) / 10.0f, (unsigned) id(frames_total),
+                   (unsigned) id(tx_errors));
+          id(frames_window) = 0;
+
+text_sensor:
+  - platform: template
+    id: heater_state
+    name: "Heater state"
+  - platform: template
+    id: heater_fault
+    name: "Heater fault"
+  - platform: template
+    id: pro_command
+    name: "Controller command"
+
+sensor:
+  - platform: template
+    id: pro_setpoint
+    name: "Controller setpoint"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    id: pro_room_temp
+    name: "Controller room temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    id: heater_temp
+    name: "Heater regulating temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+  - platform: template
+    name: "CAN frames total"
+    lambda: return id(frames_total);
+    accuracy_decimals: 0
+    update_interval: 10s
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
