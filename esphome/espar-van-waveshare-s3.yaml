@@ -34,9 +34,24 @@ substitutions:
 esphome:
   name: espar-heater-s3
   friendly_name: Espar CAN Probe   # keeps the HA device and entity IDs
+  includes:
+    - pro_settings.h
   on_boot:
-    priority: 600
-    then:
+   - priority: -100
+     then:
+      # Last settings seen from the Pro (kept in flash): the Pro only sends them when a
+      # setting is confirmed and at its power-up, so show the stored ones after a reboot.
+      - lambda: |-
+          id(pro_timer1).publish_state(pro_timer_text(id(t1_raw)));
+          id(pro_timer2).publish_state(pro_timer_text(id(t2_raw)));
+          id(pro_timer3).publish_state(pro_timer_text(id(t3_raw)));
+          id(pro_clock).publish_state(pro_clock_text(id(clk_raw)));
+      # Cohabitation with the EasyStart Pro (the board = control unit 2), on by default
+      - lambda: |-
+          id(espar).set_coh_status_sensor(id(coh_status));
+          id(espar).set_cohabitation(id(coh_wanted));
+   - priority: 600
+     then:
       - lambda: |-
           // Log every frame (tag "csv", SavvyCAN layout, like the capture firmware)
           // and decode the Pro's command and the heater's state.
@@ -102,6 +117,15 @@ esphome:
                 id(pro_setpoint).publish_state(sp_c);
               if (!(std::isnan(room_c) && std::isnan(id(pro_room_temp).state)) && room_c != id(pro_room_temp).state)
                 id(pro_room_temp).publish_state(room_c);
+            } else if (can_id >= 0x67 && can_id <= 0x69 && len >= 7) {
+              // The Pro's timers 1-3 (listen only; the board never receives its own frames)
+              const uint64_t raw = pro_pack(d, 7);
+              if (can_id == 0x67 && raw != id(t1_raw)) { id(t1_raw) = raw; id(pro_timer1).publish_state(pro_timer_text(raw)); }
+              if (can_id == 0x68 && raw != id(t2_raw)) { id(t2_raw) = raw; id(pro_timer2).publish_state(pro_timer_text(raw)); }
+              if (can_id == 0x69 && raw != id(t3_raw)) { id(t3_raw) = raw; id(pro_timer3).publish_state(pro_timer_text(raw)); }
+            } else if (can_id == 0x10A && len >= 6) {
+              const uint64_t raw = pro_pack(d, 6);
+              if (raw != id(clk_raw)) { id(clk_raw) = raw; id(pro_clock).publish_state(pro_clock_text(raw)); }
             }
           });
 
@@ -125,6 +149,24 @@ api:
   # Default 15 min: a reboot while heating would leave the heater without a
   # controller. The frost-protection failsafe below handles a lost HA instead.
   reboot_timeout: 0s
+  # PROD: write a timer of the EasyStart Pro (the Pro runs it by itself).
+  # numero 1-3, jours = bit 1 lundi ... bit 7 dimanche (254 = tous les jours, 62 = lun-ven),
+  # mode "chauffe" or "ventilation", consigne 8-25 °C, duree 10-120 min.
+  actions:
+    - action: ecrire_minuterie
+      variables:
+        numero: int
+        jours: int
+        heure: int
+        minute: int
+        mode: string
+        consigne: float
+        duree: int
+        active: bool
+      then:
+        - lambda: |-
+            id(espar).coh_set_timer(numero, jours, heure, minute, mode == "ventilation" ? 2 : 1,
+                                    consigne, duree, active);
 
 ota:
   - platform: esphome
@@ -268,6 +310,21 @@ select:
 # Wake the bus without controlling anything (HA script "Chauffage – actualiser").
 # Switches itself off after 2 min.
 switch:
+  # PROD: the board is control unit 2 next to the EasyStart Pro and commands the heater
+  # through it (HA "Chauffage" thermostat). Needs one regroup on the Pro with the board
+  # present (MISMATCH → OK). Off = listening only.
+  - platform: template
+    name: "Cohabitation télécommande (carte = n°2)"
+    icon: mdi:remote-tv
+    lambda: return id(espar).get_cohabitation();
+    turn_on_action:
+      - lambda: |-
+          id(coh_wanted) = true;
+          id(espar).set_cohabitation(true);
+    turn_off_action:
+      - lambda: |-
+          id(coh_wanted) = false;
+          id(espar).set_cohabitation(false);
   # TEST ONLY, READ-ONLY: read every heater data identifier between the two numbers
   # below (UDS 0x22) and log the answers (tag didscan). Writes nothing.
   - platform: template
@@ -337,6 +394,36 @@ switch:
       - lambda: id(espar).set_pro1_test(true);
     turn_off_action:
       - lambda: id(espar).set_pro1_test(false);
+  # TEST ONLY: identity used by the tests above. On = 02 00 00, lower than the
+  # D2's Pro (44 73 04): does the real Pro give way and become unit 2?
+  # Off = the default 82 B6 09 (higher). Set it before starting a test.
+  - platform: template
+    name: "Test : identité petite (02 00 00)"
+    icon: mdi:sort-numeric-ascending
+    entity_category: config
+    lambda: return id(espar).get_controller_id() == 0x020000;
+    turn_on_action:
+      - lambda: |-
+          if (!id(espar).get_pro1_test()) id(espar).set_controller_id(0x020000);
+    turn_off_action:
+      - lambda: |-
+          if (!id(espar).get_pro1_test()) id(espar).set_controller_id(0x82B609);
+  # TEST ONLY: the unit-2 tests below speak with the real unit-2 numbers seen on
+  # 2026-12-13: presence 0x613 (node 0x13), frames 0x54–0x6D + 0x9C, clock 0x10B.
+  # Off = the old guess (node 0x0E, the Pro's own IDs).
+  - platform: template
+    name: "Test : numéros de la n°2 (0x613)"
+    icon: mdi:numeric-2-box-multiple-outline
+    entity_category: config
+    lambda: return id(espar).get_unit2_ids();
+    turn_on_action:
+      - lambda: |-
+          id(espar).set_unit2_ids(true);
+          id(espar).set_wake_node(0x13);
+    turn_off_action:
+      - lambda: |-
+          id(espar).set_unit2_ids(false);
+          id(espar).set_wake_node(0x0E);
   - platform: template
     name: "Test Pro n°2 : démarrage copié"
     icon: mdi:flask-outline
@@ -444,6 +531,18 @@ switch:
 
 number:
   - platform: template
+    name: "Test heure : compteur"
+    icon: mdi:counter
+    entity_category: config
+    optimistic: true
+    min_value: 1
+    max_value: 3
+    step: 1
+    initial_value: 1
+    mode: box
+    on_value:
+      - lambda: id(clk_cnt) = (int) x;
+  - platform: template
     name: "Lecture config debut"
     icon: mdi:numeric
     entity_category: config
@@ -515,6 +614,15 @@ number:
       - lambda: id(espar).set_node_scan_hi((uint8_t) x);
 
 button:
+  # PROD: set the Pro's clock to the real time (also done by itself, see interval)
+  - platform: template
+    name: "Mettre la télécommande à l'heure"
+    icon: mdi:clock-check-outline
+    on_press:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) { ESP_LOGW("coh", "no SNTP time yet"); return; }
+          id(espar).coh_set_clock((now.day_of_week + 5) % 7, now.hour, now.minute, now.second);
   - platform: template
     name: "Marker"
     icon: mdi:map-marker
@@ -582,13 +690,29 @@ button:
           then:
             - lambda: |-
                 auto now = id(sntp_time).now();
-                if (id(tt_ok)) id(espar).send_clock_test((now.day_of_week + 5) % 7, now.hour, now.minute, now.second, true, id(tt_cnt));
+                if (id(tt_ok)) id(espar).send_clock_test((now.day_of_week + 5) % 7, now.hour, now.minute, now.second, 3, id(tt_cnt));
             - delay: 150ms
       - delay: 1s
       - repeat:
           count: 4
           then:
             - lambda: if (id(tt_ok)) id(espar).send_timer_test(id(tt_mask), id(tt_h), id(tt_mi), 10, true, id(tt_cnt));
+            - delay: 150ms
+  # TEST ONLY (2026-12-13): clock in the exact format this Pro sent after its clock was set in the
+  # menu (16 2E 40 30 10 07 = Sunday 16:11:00, "time set", counter 1, last byte 07), with another
+  # time (12:34) and the next counter (2). Does the Pro's display jump to 12:34?
+  - platform: template
+    name: "Test heure 12:34 (format Pro)"
+    icon: mdi:clock-edit-outline
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                auto now = id(sntp_time).now();
+                uint8_t wd = now.is_valid() ? (now.day_of_week + 5) % 7 : 6;
+                id(espar).send_clock_test(wd, 12, 34, 0, 3, id(clk_cnt), 0x07);
             - delay: 150ms
   - platform: template
     name: "Test minuterie 1 : desactiver"
@@ -607,11 +731,277 @@ button:
     entity_category: config
     on_press:
       - lambda: id(espar).start_roll_call(30000);
+  # TEST ONLY (during "la carte = Pro n°1"): replay what the D2's Pro sent as unit 1
+  # when a regroup was confirmed with a unit 2 present (captured 2026-12-13 16:48):
+  # 0x66 "new device" loop, roll call 12 s, 0x5D 04 00 FF FF, 0x66 loop, final settings burst.
+  - platform: template
+    name: "Test : rejouer la mise en service (n°1)"
+    icon: mdi:replay
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x02,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x03,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x02,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x03,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - lambda: id(espar).start_roll_call(12000, false);
+      - delay: 13s
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x5D, {0x04,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+            - delay: 150ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x02,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x03,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x02,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_pro1_raw(0x66, {0x03,0x10,0x00,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                id(espar).send_pro1_raw(0x5C, {0x1E,0x00,0x1E,0x00,0x00,0x00,0x05,0x00});
+                id(espar).send_pro1_raw(0x5F, {0x1E,0x00,0x1E,0x00,0x00,0x00,0x05,0x00});
+                id(espar).send_pro1_raw(0x62, {0x12,0x00,0x40,0x00,0x08,0x00,0x00,0xF0});
+                id(espar).send_pro1_raw(0x63, {0x9E,0x01,0x01,0x02,0x00,0x00,0x00,0x00});
+                id(espar).send_pro1_raw(0x64, {0x3C,0x0A,0x05,0x00,0xC8,0x00,0xFF,0x03});
+                id(espar).send_pro1_raw(0x66, {0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00});
+                id(espar).send_pro1_raw(0x67, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x68, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x69, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x6A, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x6B, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x6C, {0xBE,0x3E,0x27,0x40,0x01,0x1E,0x02,0x00});
+                id(espar).send_pro1_raw(0x6D, {0x12,0x50,0x00,0x00,0x00,0x00,0x00,0xF0});
+                id(espar).send_pro1_raw(0x10A, {0x10,0x20,0xB4,0x20,0x10,0x01});
+                id(espar).send_pro1_raw(0x65, {0xBC,0x02,0x01,0x00,0x00,0x00,0x00,0x00});
+            - delay: 150ms
+  # TEST ONLY: as control unit 2 (needs "numéros de la n°2" + "Test Pro n°2 : démarrage
+  # copié" running): the FAN request heard from the D2's Pro as unit 2 (0xF9 09 02 1E 00
+  # 00 00 FE FF x4 + FAN on 0xF0), 20 s, then its stop request (0xF9 0C 00 FF FF 00 00 FE FF
+  # x4 + Off on 0xF0). Never HEAT.
+  - platform: template
+    name: "Test n°2 : demande ventilation 20 s"
+    icon: mdi:fan
+    entity_category: config
+    on_press:
+      - lambda: id(espar).send_unit2_request({0x09,0x02,0x1E,0x00,0x00,0x00,0xFE,0xFF});
+      - delay: 70ms
+      - lambda: id(espar).set_force_fan_test(true);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x09,0x02,0x1E,0x00,0x00,0x00,0xFE,0xFF});
+      - delay: 20s
+      - lambda: id(espar).send_unit2_request({0x0C,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+      - delay: 70ms
+      - lambda: id(espar).set_force_fan_test(false);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x0C,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+  # TEST ONLY: as control unit 2, the real time on the unit-2 clock ID (0x10B), in the
+  # format the D2's Pro used when its clock was set (flags 11, last byte 07).
+  - platform: template
+    name: "Test n°2 : régler l'heure (heure réelle)"
+    icon: mdi:clock-check-outline
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: |-
+                auto now = id(sntp_time).now();
+                if (!now.is_valid() || !id(espar).get_unit2_ids()) { ESP_LOGW("clock", "no SNTP time or not unit 2 - not sent"); return; }
+                id(espar).send_clock_test((now.day_of_week + 5) % 7, now.hour, now.minute, now.second, 3, id(clk_cnt), 0x07);
+            - delay: 150ms
+  # TEST ONLY, REAL HEAT: as control unit 2, the HEAT request heard from the D2's Pro as
+  # unit 2 (19 degC, 30 min), then its stop request after 60 s. Someone must be at the heater.
+  - platform: template
+    name: "Test n°2 : demande chauffage 19 °C 60 s"
+    icon: mdi:fire
+    entity_category: config
+    on_press:
+      - lambda: id(espar).send_unit2_request({0x05,0x05,0x1E,0x00,0x00,0x00,0xBE,0x00});
+      - delay: 70ms
+      - lambda: id(espar).set_unit2_heat_test(true);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x05,0x05,0x1E,0x00,0x00,0x00,0xBE,0x00});
+      - delay: 60s
+      - lambda: id(espar).send_unit2_request({0x08,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+      - delay: 70ms
+      - lambda: id(espar).set_unit2_heat_test(false);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x08,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+  - platform: template
+    name: "Test n°2 : demande arrêt chauffage"
+    icon: mdi:fire-off
+    entity_category: config
+    on_press:
+      - lambda: id(espar).send_unit2_request({0x08,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+      - delay: 70ms
+      - lambda: id(espar).set_unit2_heat_test(false);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x08,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+  # TEST ONLY: as control unit 2, write timer 1 = every day 06:30, heat 20 degC, 30 min,
+  # INACTIVE (starts nothing), change counter 2. Read it back in the Pro's timer menu.
+  - platform: template
+    name: "Test n°2 : écrire minuterie 1 (06:30, inactive)"
+    icon: mdi:timer-edit-outline
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_unit2_timer(1, 200, 0xFE, 6, 30, 1, 30, false, 2);
+            - delay: 150ms
+  # TEST ONLY: as control unit 2, timer 1 = every day, start in about 3 min (real time,
+  # the Pro's clock must be right), FAN 10 min, ACTIVE. Then the button below makes it
+  # inactive again so it does not run every day.
+  - platform: template
+    name: "Test n°2 : minuterie 1 active (ventilation dans 3 min)"
+    icon: mdi:timer-play-outline
+    entity_category: config
+    on_press:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) { ESP_LOGW("timer", "no SNTP time yet - not sent"); id(tt_ok) = false; return; }
+          auto tgt = ESPTime::from_epoch_local(((now.timestamp + 150 + 59) / 60) * 60);
+          id(tt_h) = tgt.hour; id(tt_mi) = tgt.minute; id(tt_ok) = true;
+          ESP_LOGW("timer", "unit-2 timer 1 target %02d:%02d", tgt.hour, tgt.minute);
+      - repeat:
+          count: 4
+          then:
+            - lambda: if (id(tt_ok)) id(espar).send_unit2_timer(1, 200, 0xFE, id(tt_h), id(tt_mi), 2, 10, true, 3);
+            - delay: 150ms
+  - platform: template
+    name: "Test n°2 : minuterie 1 inactive"
+    icon: mdi:timer-off-outline
+    entity_category: config
+    on_press:
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(espar).send_unit2_timer(1, 200, 0xFE, 6, 30, 1, 30, false, 1);
+            - delay: 150ms
+  - platform: template
+    name: "Test n°2 : demande arrêt ventilation"
+    icon: mdi:fan-off
+    entity_category: config
+    on_press:
+      - lambda: id(espar).send_unit2_request({0x0C,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
+      - delay: 70ms
+      - lambda: id(espar).set_force_fan_test(false);
+      - repeat:
+          count: 3
+          then:
+            - delay: 150ms
+            - lambda: id(espar).send_unit2_request({0x0C,0x00,0xFF,0xFF,0x00,0x00,0xFE,0xFF});
   - platform: restart
     name: "Restart"
     icon: mdi:restart
 
 globals:
+  - id: coh_wanted
+    type: bool
+    restore_value: yes
+    initial_value: "true"
+  # Last timer / clock frames seen from the Pro (bytes packed little-endian), kept in flash.
+  # Initial values = the frames captured on 2026-12-13 (T1 every day 01:00 heat 8 degC 30 min
+  # inactive, T2/T3 factory Mo-Fr 07:00 heat 19 degC 30 min inactive, clock set).
+  - id: t1_raw
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0x011E010021FE50ULL'
+  - id: t2_raw
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0x031E0100273EBEULL'
+  - id: t3_raw
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0x031E0100273EBEULL'
+  - id: clk_raw
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0x071030C42F16ULL'
+  # Change counter for the 12:34 clock test (2-bit, 1..3). Set from the web page before pressing.
+  - id: clk_cnt
+    type: int
+    initial_value: '1'
   - id: tt_mask
     type: int
     initial_value: '0x02'
@@ -653,6 +1043,23 @@ globals:
     initial_value: "NAN"
 
 interval:
+  # PROD: cohabitation back on after a reboot (the on_boot call alone was not enough on
+  # 2026-12-13 18:10: the switch stayed off after the update).
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (id(coh_wanted) && !id(espar).get_cohabitation()) {
+            ESP_LOGW("coh", "cohabitation wanted but off - switching it on");
+            id(espar).set_cohabitation(true);
+          }
+  # PROD: after a power cut the Pro restarts at Monday 00:00 (clock "not set"): set it.
+  - interval: 60s
+    then:
+      - lambda: |-
+          if (!id(espar).get_cohabitation() || id(espar).coh_pro_clock_set()) return;
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) return;
+          id(espar).coh_set_clock((now.day_of_week + 5) % 7, now.hour, now.minute, now.second);
   # HA lost while heating → frost protection after ${failsafe_delay}; restored when HA is back
   - interval: 10s
     then:
@@ -709,12 +1116,48 @@ interval:
 
 binary_sensor:
   - platform: template
+    id: pro_timer_active_bs
+    name: "Minuterie active"
+    icon: mdi:timer-alert-outline
+    lambda: return pro_timer_active(id(t1_raw)) || pro_timer_active(id(t2_raw)) || pro_timer_active(id(t3_raw));
+  - platform: template
     id: frost_bs
     name: "Hors-gel auto"
     icon: mdi:snowflake-thermometer
     lambda: return id(frost_active);
 
 text_sensor:
+  # Cohabitation state (the board as control unit 2 next to the EasyStart Pro)
+  - platform: template
+    id: coh_status
+    name: "Cohabitation télécommande"
+    icon: mdi:remote-tv
+    filters:
+      - map:
+          - "Off -> Arrêtée (écoute seule)"
+          - "Standby -> En veille (bus endormi)"
+          - "Waking -> Réveil du bus…"
+          - "Present -> Liée, télécommande présente"
+          - "Request sent -> Demande envoyée à la télécommande"
+          - "No remote -> Pas de réponse de la télécommande"
+          - "Mismatch -> MISMATCH sur la télécommande : valider le regroupement"
+  # The EasyStart Pro's timers and clock, read from its settings frames (0x67-0x69, 0x10A)
+  - platform: template
+    id: pro_timer1
+    name: "Minuterie 1"
+    icon: mdi:timer-outline
+  - platform: template
+    id: pro_timer2
+    name: "Minuterie 2"
+    icon: mdi:timer-outline
+  - platform: template
+    id: pro_timer3
+    name: "Minuterie 3"
+    icon: mdi:timer-outline
+  - platform: template
+    id: pro_clock
+    name: "Horloge télécommande"
+    icon: mdi:clock-outline
   - platform: template
     id: heater_state
     name: "Heater state"

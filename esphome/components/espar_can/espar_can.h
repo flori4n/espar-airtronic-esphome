@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 // =============================================================================
 //  Espar Airtronic S3 CAN Controller — ESPHome External Component
 //  Trooper camper project.  WeAct CAN485 V1.0  (ESP32 TWAI)
@@ -254,7 +255,9 @@ class EsparCanComponent : public climate::Climate,
   // wd: Monday = 0. Does the Pro take the clock of another unit?
   // set/counter: "weekday set / time set" flags (B1 bits 0-1) and the 2-bit change
   // counter (B2 bits 6-7) a real Pro sends once its clock was set in the menu.
-  void send_clock_test(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se, bool set = false, uint8_t counter = 0);
+  // flags: B1 bits 0-1 (1 = weekday set, 2 = time set). b5: last byte (01 at power-up, 07 seen after a menu change).
+  void send_clock_test(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se, uint8_t flags = 0, uint8_t counter = 0,
+                       uint8_t b5 = 0x01);
   // TEST ONLY: one 0x67 frame (timer 1, the Pro's layout), sent even in CAN standby.
   // Mode is always 02 (fan), never heat. day_mask: bit 1 = Monday ... bit 7 = Sunday.
   // Does the Pro take a timer (settings) from another unit and run it itself?
@@ -271,8 +274,47 @@ class EsparCanComponent : public climate::Climate,
   // roll (0x60D D2 = 11, NM Repeat Message Request) for 30 s and resends its settings,
   // to record what the real Pro answers when it is not first. Ends after 10 min.
   void set_pro1_test(bool on);
+  // TEST ONLY: speak with the CAN IDs of control unit 2, as the D2's Pro did when
+  // it gave way to a "Pro n°1" with a lower identity (2026-12-13): 0x54–0x6D
+  // + 0x9C (0xF0–0x109), clock 0x10A → 0x10B. Presence = node 0x13 (0x613), set
+  // with set_wake_node(). Applies to every frame sent through send_frame_().
+  void set_unit2_ids(bool on) { unit2_ids_ = on; }
+  bool get_unit2_ids() const { return unit2_ids_; }
   bool get_pro1_test() const { return pro1_test_ && clone_test_; }
-  void start_roll_call(uint32_t ms);   // manual roll call during the test
+  void start_roll_call(uint32_t ms, bool with_settings = true);   // manual roll call during the test
+  // TEST ONLY: one settings frame (0x5C–0x6D, 0x10A) as "Pro n°1", only while that
+  // test runs. Used to replay what the real Pro sent as unit 1 during a regroup.
+  void send_pro1_raw(uint32_t id, const std::vector<uint8_t> &d);
+  // TEST ONLY: one "request" frame of control unit 2 (0xF9 = 0x5D + 0x9C), as the
+  // D2's Pro sent it as unit 2 on 2026-12-13. FAN on (09) and FAN off (0C) only,
+  // and only while the unit-2 start-up clone runs with the unit-2 IDs.
+  void send_unit2_request(const std::vector<uint8_t> &d);
+  // TEST ONLY: HEAT 19.0 degC (0xF0 01 05 BE 00, as heard from the Pro as unit 2) or back
+  // to Off, only while the unit-2 clone runs with the unit-2 IDs. The request frame
+  // (0xF9 05 05 1E 00 00 00 BE 00 / 08 00 FF FF 00 00 FE FF) is sent by the caller.
+  void set_unit2_heat_test(bool on);
+
+  // ── COHABITATION (prod): the board is control unit 2 next to the EasyStart Pro ──
+  // Learnt on the D2 24 V on 2026-12-13 (captures-d2/RESULTATS.md): unit 2 = NM 0x613,
+  // frames 0x54–0x6D + 0x9C, clock 0x10B. It commands through the Pro: a request on
+  // 0xF9 (x4), the Pro takes it into its own 0x54. When it does not command, its
+  // 0xF0 always repeats the Pro's 0x54 (a different order makes the heater toggle).
+  // The Pro must have been regrouped once with the board present (MISMATCH → OK).
+  void set_cohabitation(bool on);
+  bool get_cohabitation() const { return coh_enabled_; }
+  // Real time for the Pro's clock (0x10B), weekday 0 = Monday. Sent when the Pro's clock
+  // is not set (power-up) or by hand. counter: next after the Pro's own.
+  void coh_set_clock(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se);
+  bool coh_pro_clock_set() const { return pro_clock_seen_ && (pro_clock_[1] & 0x03) == 0x03; }
+  // Timer 1..3 of the Pro (0x103–0x105). mode 1 heat, 2 fan; setpoint in °C; minutes 10–120.
+  void coh_set_timer(uint8_t idx, uint8_t day_mask, uint8_t h, uint8_t mi, uint8_t mode, float setpoint_c,
+                     uint8_t minutes, bool active);
+  void set_coh_status_sensor(text_sensor::TextSensor *s) { coh_status_sensor_ = s; }
+  // TEST ONLY: write timer 1..3 as control unit 2 (0x103–0x105 = 0x67–0x69 + 0x9C), in the
+  // layout read from the D2's Pro: setpoint 0.1 degC, weekday mask (bit 1 Mon .. bit 7 Sun),
+  // 0x20|hour, minute, mode (01 heat, 02 fan), 0x80 active | minutes, change counter, 00.
+  void send_unit2_timer(uint8_t idx, uint8_t setpoint_x10, uint8_t day_mask, uint8_t h, uint8_t mi, uint8_t mode,
+                        uint8_t dur_min, bool active, uint8_t counter);
   // TEST ONLY (auto standby): act as a clone of the Pro, awake and commanding
   // Off, ignoring the real Pro. With set_force_fan_test(true) on top: clone + FAN.
   // The room value sent is the last one the real Pro sent (if seen since boot).
@@ -539,6 +581,8 @@ class EsparCanComponent : public climate::Climate,
   uint8_t  wake_node_{0x0E};
   bool     nm_unit2_{false};         // heartbeat on 0x60E (node 0x0E) instead of 0x60D
   bool     pro1_test_{false};
+  bool     unit2_ids_{false};
+  bool     rollcall_settings_{true};
   bool     pro1_seen_other_{false};
   bool     rollcall_on_{false};
   uint32_t rollcall_until_{0};
@@ -672,6 +716,48 @@ class EsparCanComponent : public climate::Climate,
   uint32_t t_diag_request_{0};
   uint32_t t_diag_done_{0};
   uint32_t bus_awake_since_{0};       // heater frames resumed after a silence
+  // ── COHABITATION state ──
+  bool     coh_enabled_{false};
+  bool     coh_nm_on_{false};          // NM 0x613 being sent (we ask for the bus)
+  bool     coh_app_on_{false};         // 0xF0–0xF3 / 0x101 being sent (bus awake)
+  uint32_t coh_last_rx_ms_{0};         // last frame from another node
+  uint32_t coh_last_pro_nm_ms_{0};     // last 0x60D
+  uint32_t coh_need_until_{0};         // keep NM on until (command, roll call...)
+  uint32_t coh_t_nm_{0}, coh_t_app_{0}, coh_t_101_{0};
+  uint8_t  coh_101_seq_{0};
+  uint8_t  pro54_[4]{0x00, 0x00, 0xFE, 0xFF};
+  bool     pro54_valid_{false};
+  uint32_t pro54_ms_{0};
+  uint8_t  coh_f0_[4]{0x00, 0x00, 0xFE, 0xFF};   // override while a request is being taken
+  uint32_t coh_f0_until_{0};
+  uint8_t  coh_req_[8]{};
+  uint8_t  coh_req_left_{0};
+  uint32_t coh_req_t_{0};
+  bool     coh_req_wait_pro_{false};   // request queued until the Pro is awake
+  uint32_t coh_req_queued_ms_{0};
+  bool     coh_settings_pending_{false};
+  uint8_t  coh_settings_left_{0};
+  uint32_t coh_t_settings_{0};
+  bool     coh_rollcall_seen_{false};
+  uint8_t  pro_clock_[6]{};
+  bool     pro_clock_seen_{false};
+  uint8_t  pro_timer_ctr_[3]{0, 0, 0};
+  uint8_t  coh_timer_[3][8]{};
+  uint8_t  coh_timer_left_[3]{0, 0, 0};
+  uint32_t coh_t_timer_{0};
+  uint8_t  coh_clock_[6]{};
+  uint8_t  coh_clock_left_{0};
+  uint32_t coh_t_clock_{0};
+  std::string coh_status_;
+  text_sensor::TextSensor *coh_status_sensor_{nullptr};
+  void coh_rx_(const twai_message_t &msg);
+  void coh_loop_(uint32_t now);
+  void coh_control_();
+  void coh_queue_request_(const uint8_t *req, const uint8_t *f0);
+  void coh_send_settings_();
+  void coh_follow_pro_();
+  void coh_publish_status_(const char *s);
+
   // ── TEST: read-only identifier scan ──
   void handle_did_scan_(uint32_t now);
   void handle_did_scan_frame_(const twai_message_t &msg);
