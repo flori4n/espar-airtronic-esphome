@@ -17,7 +17,14 @@
 //   fan 30 min   09 02 1E 00 00 00 FE FF      stop fan   0C 00 FF FF 00 00 FE FF
 //   heat 19 °C   05 05 1E 00 00 00 BE 00      stop heat  08 00 FF FF 00 00 FE FF
 // (D3–D4 minutes, D7–D8 setpoint in 0.1 °C: the Pro's own 0x5D uses the same
-// layout, e.g. 09 05 1E 00 00 00 D2 00 for 21 °C; other durations: not heard.)
+// layout, e.g. 09 05 1E 00 00 00 D2 00 for 21 °C; 720 min shows as 720 min.)
+// D1 = (change counter << 2) | state: counter 1→2→3→1 with every request, state
+// 0 = off, 1 = on, 3 = started by a timer. Every sequence heard fits: 04, 09, 0C,
+// 05, 08 from the Pro as unit 2; 08, 0F, 04, 09, 0C from the Pro as unit 1.
+// A request whose counter is the one the Pro already has is IGNORED (seen: a
+// second 05 with another setpoint changed nothing), so the counter goes on from
+// the last one seen, and the request is sent again with the next counter when the
+// Pro's 0x54 does not follow.
 // Between requests, 0xF0 MUST repeat the Pro's 0x54: an Off from unit 2 while the
 // Pro heats makes the heater start and stop over and over (seen, pump clicking).
 // The Pro checks that unit 2 is there when it wakes or powers up (roll call): a
@@ -37,14 +44,17 @@ namespace espar_can {
 static const char *const TAG = "espar_can.coh";
 
 static constexpr uint32_t COH_NM_ID          = 0x613;
-static constexpr uint32_t COH_BUS_AWAKE_MS   = 1500;   // no frame from others for this long = bus asleep
+static constexpr uint32_t COH_BUS_AWAKE_MS   = 1500;   // no 0x60D for this long = the Pro was asleep
+static constexpr uint32_t COH_NM_AWAKE_MS    = 300;    // NM every 100 ms: none for this long = network going to sleep
 static constexpr uint32_t COH_WAKE_NM_MS     = 4000;   // NM after the Pro wakes (like the 0E answer that worked)
 static constexpr uint32_t COH_ROLLCALL_NM_MS = 15000;  // NM around a roll call
 static constexpr uint32_t COH_CMD_NM_MS      = 10000;  // NM around one of our requests
 static constexpr uint32_t COH_REQ_WAIT_MS    = 6000;   // give up when the Pro does not show up
-static constexpr uint32_t COH_F0_HOLD_MS     = 1200;   // our 0xF0 shows the request until the Pro takes it
+static constexpr uint32_t COH_F0_HOLD_MS     = 700;    // our 0xF0 shows the request until the Pro takes it
                                                        // (it took it in 0.2–0.5 s; kept short: a refused request
                                                        // must not leave two different orders on the bus)
+static constexpr uint32_t COH_REQ_CHECK_MS   = 900;    // after the 1st frame: has the Pro's 0x54 followed?
+static constexpr uint8_t  COH_REQ_MAX_TRIES  = 3;      // one per counter value
 static constexpr uint32_t COH_REPEAT_MS      = 150;    // 4 frames 150 ms apart, as the Pro does
 
 static void tx_wait(uint32_t id, const uint8_t *d, uint8_t len) {
@@ -60,6 +70,39 @@ void EsparCanComponent::coh_publish_status_(const char *s) {
   coh_status_ = s;
   ESP_LOGI(TAG, "Cohabitation: %s", s);
   if (coh_status_sensor_) coh_status_sensor_->publish_state(coh_status_);
+}
+
+void EsparCanComponent::note_bus_rx_() {
+  const uint32_t now = millis();
+  bus_last_rx_ms_ = now;
+  bus_window_rx_++;
+}
+
+void EsparCanComponent::update_bus_status_(uint32_t now) {
+  if (bus_stats_ms_ == 0) bus_stats_ms_ = now;
+  const uint32_t elapsed = now - bus_stats_ms_;
+  if (elapsed >= 1000) {
+    const float fps = bus_window_rx_ * 1000.0f / elapsed;
+    if (bus_frames_per_second_sensor_) bus_frames_per_second_sensor_->publish_state(fps);
+    bus_window_rx_ = 0;
+    bus_stats_ms_ = now;
+  }
+
+  const bool active = bus_last_rx_ms_ != 0 && (now - bus_last_rx_ms_) < 2000;
+  const char *state = active ? "Actif" : "Dormant";
+  if (bus_status_sensor_ && bus_status_sensor_->state != state)
+    bus_status_sensor_->publish_state(state);
+
+  if (bus_idle_seconds_sensor_) {
+    const float idle = bus_last_rx_ms_ == 0 ? 0.0f : (now - bus_last_rx_ms_) / 1000.0f;
+    bus_idle_seconds_sensor_->publish_state(idle);
+  }
+}
+
+void EsparCanComponent::coh_publish_remaining_(int32_t minutes) {
+  if (minutes == coh_remaining_pub_) return;
+  coh_remaining_pub_ = minutes;
+  if (coh_remaining_sensor_) coh_remaining_sensor_->publish_state(minutes < 0 ? NAN : (float) minutes);
 }
 
 void EsparCanComponent::set_cohabitation(bool on) {
@@ -78,6 +121,9 @@ void EsparCanComponent::set_cohabitation(bool on) {
   coh_nm_on_ = coh_app_on_ = false;
   coh_req_left_ = 0;
   coh_req_wait_pro_ = false;
+  coh_req_check_at_ = 0;
+  coh_run_ours_ = false;
+  coh_fa_left_ = 0;
   coh_need_until_ = millis();
   auto_announce_ = false;            // no more answers as node 0E: we are node 13
   ESP_LOGW(TAG, "Cohabitation %s", on ? "ON — the board is control unit 2 (0x613)" : "OFF — listening only");
@@ -91,7 +137,7 @@ void EsparCanComponent::coh_rx_(const twai_message_t &msg) {
   const uint32_t id = msg.identifier;
   const uint8_t *d  = msg.data;
   const uint8_t n   = msg.data_length_code;
-  coh_last_rx_ms_ = now;
+  if (id >= 0x600 && id <= 0x67F) coh_last_nm_ms_ = now;   // NM of the Pro, the heater...
 
   if (id == 0x60D && n >= 3) {
     const bool was_quiet = (now - coh_last_pro_nm_ms_) > COH_BUS_AWAKE_MS;
@@ -127,8 +173,29 @@ void EsparCanComponent::coh_rx_(const twai_message_t &msg) {
         this->publish_state();
       }
     }
+    // Off, and nothing of ours on its way: whatever run there was is over
+    if (d[0] == 0x00 && coh_req_left_ == 0 && !coh_req_wait_pro_ && coh_req_check_at_ == 0) {
+      coh_run_ours_ = false;
+      coh_fa_left_  = 0;
+      if (coh_enabled_) coh_publish_remaining_(0);
+    }
     // The Pro took our request: back to repeating it
-    if ((int32_t) (coh_f0_until_ - now) > 0 && d[0] == coh_f0_[0] && d[1] == coh_f0_[1]) coh_f0_until_ = now;
+    if ((int32_t) (coh_f0_until_ - now) > 0 && memcmp(d, coh_f0_, 4) == 0) coh_f0_until_ = now;
+    return;
+  }
+  if (id == 0x5D && n >= 4) {
+    coh_req_ctr_ = (d[0] >> 2) & 0x03;       // the Pro's own event (start, stop, timer, regroup)
+    if ((d[0] >> 2) != 0) {                  // not the power-up frame (all 00)
+      coh_run_ours_ = false;                 // the Pro runs (or ended) it: its countdown counts
+      coh_fa_left_  = 0;
+      const uint16_t m = static_cast<uint16_t>(d[2] | (d[3] << 8));
+      if (coh_enabled_) coh_publish_remaining_((d[0] & 0x03) != 0 && m != 0xFFFF ? m : 0);
+    }
+    return;
+  }
+  if (id == 0x5E && n >= 2) {                // the Pro's countdown: minutes left, every 60 s
+    const uint16_t m = static_cast<uint16_t>(d[0] | (d[1] << 8));
+    if (coh_enabled_ && !coh_run_ours_ && pro54_valid_ && pro54_[0] != 0x00 && m != 0xFFFF) coh_publish_remaining_(m);
     return;
   }
   if (id == 0x10A && n >= 6) {
@@ -184,17 +251,22 @@ void EsparCanComponent::coh_send_settings_() {
 void EsparCanComponent::coh_queue_request_(const uint8_t *req, const uint8_t *f0) {
   memcpy(coh_req_, req, 8);
   memcpy(coh_f0_, f0, 4);
+  coh_req_ctr_       = (uint8_t) ((coh_req_ctr_ % 3) + 1);
+  coh_req_[0]        = (uint8_t) ((coh_req_ctr_ << 2) | (req[0] & 0x03));
+  coh_req_try_       = 1;
+  coh_req_check_at_  = 0;
   coh_req_left_      = 4;
   coh_req_wait_pro_  = true;
   coh_req_queued_ms_ = millis();
   coh_need_until_    = coh_req_queued_ms_ + COH_CMD_NM_MS;   // wakes the bus (and the Pro)
-  ESP_LOGI(TAG, "Request queued: 0xF9 %02X %02X %02X %02X %02X %02X %02X %02X",
-           req[0], req[1], req[2], req[3], req[4], req[5], req[6], req[7]);
+  if (coh_status_ == "Refused") coh_publish_status_("Waking");
+  ESP_LOGI(TAG, "Request queued: 0xF9 %02X %02X %02X %02X %02X %02X %02X %02X", coh_req_[0], coh_req_[1],
+           coh_req_[2], coh_req_[3], coh_req_[4], coh_req_[5], coh_req_[6], coh_req_[7]);
 }
 
 void EsparCanComponent::coh_control_() {
-  // Duration: the "Durée de chauffe" select. Only 30 min has been heard; others use
-  // the same minutes field (not verified). 0 = "infinite": not heard → 720 min.
+  // Duration: the "Durée de chauffe" select, in minutes (30, 60, 90 and 720 taken and
+  // shown by the Pro). 0 = "infinite": its coding has not been heard → 720 min.
   uint32_t minutes = max_run_time_ms_ / 60000;
   if (minutes == 0) minutes = 720;
   if (minutes < 10) minutes = 10;
@@ -259,7 +331,7 @@ void EsparCanComponent::coh_set_timer(uint8_t idx, uint8_t day_mask, uint8_t h, 
 
 // The climate entity shows what the Pro does (also when it is used by hand).
 void EsparCanComponent::coh_follow_pro_() {
-  if (!pro54_valid_ || coh_req_left_ != 0 || coh_req_wait_pro_) return;
+  if (!pro54_valid_ || coh_req_left_ != 0 || coh_req_wait_pro_ || coh_req_check_at_ != 0) return;
   const uint32_t now = millis();
   if ((int32_t) (coh_f0_until_ - now) > 0) return;
   climate::ClimateMode m = climate::CLIMATE_MODE_OFF;
@@ -282,19 +354,23 @@ void EsparCanComponent::coh_follow_pro_() {
 
 // ── Loop ──────────────────────────────────────────────────────────────────────
 void EsparCanComponent::coh_loop_(uint32_t now) {
-  const bool bus_awake = (now - coh_last_rx_ms_) < COH_BUS_AWAKE_MS;
+  // Network awake = another node still sends NM. When they all stop (ready to sleep),
+  // unit 2 goes quiet at once: its 0xF0–0xF3 sent until 1.5 s after the last frame woke
+  // the Pro and the heater again, every ~6 s (2026-12-13 18:10–18:30, bus never asleep).
+  const bool bus_awake = (now - coh_last_nm_ms_) < COH_NM_AWAKE_MS;
   const bool pro_awake = pro54_valid_ && (now - pro54_ms_) < 500;
 
   // Requests that wait for the Pro
   if (coh_req_wait_pro_ && (now - coh_req_queued_ms_) > COH_REQ_WAIT_MS) {
     coh_req_wait_pro_ = false;
     coh_req_left_ = 0;
+    coh_req_check_at_ = 0;
     ESP_LOGW(TAG, "Request dropped: the Pro did not show up (unplugged?)");
     coh_publish_status_("No remote");
   }
 
-  // "Probe heartbeat" (HA script "Actualiser") wakes the bus as unit 2, not as node 0E
-  if (wake_hb_on_ && (int32_t) (coh_need_until_ - now) < 2000) coh_need_until_ = now + 2000;
+  // "Probe heartbeat" and refresh_once() (HA "Actualiser") wake the bus as unit 2, not as node 0E
+  if ((wake_hb_on_ || refresh_on_) && (int32_t) (coh_need_until_ - now) < 2000) coh_need_until_ = now + 2000;
   const bool want_nm = (int32_t) (coh_need_until_ - now) > 0 || coh_req_wait_pro_ || coh_req_left_ != 0;
   coh_nm_on_ = want_nm;
   const bool app = want_nm || bus_awake;
@@ -322,10 +398,21 @@ void EsparCanComponent::coh_loop_(uint32_t now) {
   }
 
   // 0xF0–0xF3: the Pro's own order, or our request while the Pro takes it
-  if ((now - coh_t_app_) >= INTERVAL_CMD_MS) {
+  // Never an order of our own without the Pro's: until its 0x54 is heard (first 200 ms
+  // after a wake or after our reboot) nothing is sent here, so a run in progress never
+  // sees an "Off" from us.
+  const bool f0_hold = (int32_t) (coh_f0_until_ - now) > 0;
+  if ((f0_hold || pro_awake) && (now - coh_t_app_) >= INTERVAL_CMD_MS) {
     uint8_t f0[8] = {0x00, 0x00, 0xFE, 0xFF, 0xFF, 0xFF, 0x00, 0x00};
-    if ((int32_t) (coh_f0_until_ - now) > 0) memcpy(f0, coh_f0_, 4);
-    else if (pro_awake) memcpy(f0, pro54_, 4);
+    if (f0_hold) memcpy(f0, coh_f0_, 4);
+    else memcpy(f0, pro54_, 4);
+    // Room temperature of unit 2 = the Pro's own (0x54 D5–D6). A heat request from
+    // unit 2 makes the heater regulate on unit 2's value: with FF FF ("none") it ran
+    // in "Emergency run" (seen 2026-12-13 18:3x, and on the Pro as unit 2 at 17:01).
+    if (pro_room_valid_ && pro_room_word_ < 0xFE00) {
+      f0[4] = (uint8_t) (pro_room_word_ & 0xFF);
+      f0[5] = (uint8_t) (pro_room_word_ >> 8);
+    }
     static const uint8_t f1[8] = {0x10, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t f3[8] = {0x00, 0x00, 0xFE, 0xFF, 0xFE, 0xFF, 0x00, 0x00};
     tx_wait(0xF0, f0, 8);
@@ -352,9 +439,14 @@ void EsparCanComponent::coh_loop_(uint32_t now) {
       if (coh_req_left_ == 4) {
         coh_f0_until_ = now + COH_F0_HOLD_MS;
         coh_need_until_ = now + COH_CMD_NM_MS;
+        coh_req_check_at_ = (now + COH_REQ_CHECK_MS) | 1;   // never 0 (0 = nothing pending)
         coh_publish_status_("Request sent");
       }
       coh_req_left_--;
+      coh_req_t_ = now;
+    } else if (coh_fa_left_ > 0) {
+      tx_wait(0xFA, coh_fa_, 8);
+      coh_fa_left_--;
       coh_req_t_ = now;
     } else if (coh_clock_left_ > 0) {
       tx_wait(0x10B, coh_clock_, 6);
@@ -371,8 +463,58 @@ void EsparCanComponent::coh_loop_(uint32_t now) {
     }
   }
 
+  // Our run: countdown every minute (0xFA x4, as the Pro does as unit 2), stop at the end
+  if (coh_run_ours_ && coh_req_left_ == 0 && !coh_req_wait_pro_ && coh_req_check_at_ == 0) {
+    const uint32_t gone = (now - coh_run_start_ms_) / 60000;
+    const uint16_t left = gone >= coh_run_minutes_ ? 0 : static_cast<uint16_t>(coh_run_minutes_ - gone);
+    if (left != coh_run_left_) {
+      coh_run_left_ = left;
+      coh_publish_remaining_(left);
+      if (left == 0) {
+        ESP_LOGI(TAG, "Our run is over (%u min) — asking the Pro to stop", coh_run_minutes_);
+        coh_run_ours_ = false;
+        this->mode = climate::CLIMATE_MODE_OFF;
+        coh_control_();
+        this->publish_state();
+      } else {
+        coh_fa_ctr_ = (uint8_t) ((coh_fa_ctr_ % 3) + 1);
+        const uint8_t fa[8] = {(uint8_t) (left & 0xFF), (uint8_t) (left >> 8), coh_fa_ctr_, 0, 0, 0, 0, 0};
+        memcpy(coh_fa_, fa, 8);
+        coh_fa_left_ = 4;
+      }
+    }
+  }
+
+  // Did the Pro take the request? Its 0x54 must now say what we asked for.
+  if (coh_req_check_at_ != 0 && coh_req_left_ == 0 && (int32_t) (now - coh_req_check_at_) >= 0) {
+    coh_req_check_at_ = 0;
+    if (pro_awake && memcmp(pro54_, coh_f0_, 4) == 0) {
+      ESP_LOGI(TAG, "Request taken by the Pro (attempt %u)", coh_req_try_);
+      if ((coh_req_[0] & 0x03) != 0) {       // a run of ours starts (or starts again) now
+        coh_run_ours_     = true;
+        coh_run_start_ms_ = now;
+        coh_run_minutes_  = static_cast<uint16_t>(coh_req_[2] | (coh_req_[3] << 8));
+        coh_run_left_     = coh_run_minutes_;
+        coh_fa_left_      = 0;
+        coh_publish_remaining_(coh_run_minutes_);
+      } else {
+        coh_run_ours_ = false;
+        coh_publish_remaining_(0);
+      }
+    } else if (coh_req_try_ < COH_REQ_MAX_TRIES) {
+      coh_req_try_++;
+      coh_req_ctr_ = (uint8_t) ((coh_req_ctr_ % 3) + 1);
+      coh_req_[0]  = (uint8_t) ((coh_req_ctr_ << 2) | (coh_req_[0] & 0x03));
+      coh_req_left_ = 4;
+      ESP_LOGW(TAG, "Request not taken — again with counter %u (0xF9 D1 = %02X)", coh_req_ctr_, coh_req_[0]);
+    } else {
+      ESP_LOGW(TAG, "Request NOT taken by the Pro after %u attempts", coh_req_try_);
+      coh_publish_status_("Refused");
+    }
+  }
+
   if (coh_status_ != "Mismatch" || (int32_t) (coh_need_until_ - now) <= 0)
-    if (coh_req_left_ == 0 && !coh_req_wait_pro_)
+    if (coh_req_left_ == 0 && !coh_req_wait_pro_ && coh_req_check_at_ == 0 && coh_status_ != "Refused")
       coh_publish_status_(pro_awake ? "Present" : "Waking");
   coh_follow_pro_();
 }

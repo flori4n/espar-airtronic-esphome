@@ -141,6 +141,7 @@ static constexpr uint32_t DIAG_IDLE_INTERVAL_MS  = 60000;  // sweep period while
 static constexpr uint32_t DIAG_HOURS_INTERVAL_MS = 60000;  // FD17 counters move once a minute
 static constexpr uint8_t  DIAG_MAX_TIMEOUTS      =    10;  // consecutive → fall back to the idle period
 static constexpr uint32_t DIAG_WAKE_SETTLE_MS    =  5000;  // in standby: stay quiet this long after the bus woke up (a Pro asks right after waking it)
+static constexpr uint32_t REFRESH_MAX_MS         =  8000;  // refresh_once() gives up after this long
 static constexpr uint32_t DIAG_BUS_AWAKE_MS      =  1000;  // in standby: ask only while heater frames keep coming
 static constexpr uint32_t DIAG_OTHER_TESTER_MS   = 300000; // stay quiet this long after another tester (e.g. the Pro error menu) used 0x7A0
 static constexpr uint8_t  DIAG_PAD               =  0xAA;
@@ -302,6 +303,10 @@ class EsparCanComponent : public climate::Climate,
   // The Pro must have been regrouped once with the board present (MISMATCH → OK).
   void set_cohabitation(bool on);
   bool get_cohabitation() const { return coh_enabled_; }
+  // One read of everything on request (HA "Actualiser"): wake the bus, read every
+  // diagnostic value once, then let the bus sleep again (ends by itself after
+  // REFRESH_MAX_MS). The Pro and the heater stay awake ~5 s after any wake-up anyway.
+  void refresh_once();
   // Real time for the Pro's clock (0x10B), weekday 0 = Monday. Sent when the Pro's clock
   // is not set (power-up) or by hand. counter: next after the Pro's own.
   void coh_set_clock(uint8_t wd, uint8_t h, uint8_t mi, uint8_t se);
@@ -310,6 +315,15 @@ class EsparCanComponent : public climate::Climate,
   void coh_set_timer(uint8_t idx, uint8_t day_mask, uint8_t h, uint8_t mi, uint8_t mode, float setpoint_c,
                      uint8_t minutes, bool active);
   void set_coh_status_sensor(text_sensor::TextSensor *s) { coh_status_sensor_ = s; }
+  // CAN bus activity: received frames and seconds spent idle (no received frame).
+  void set_bus_status_sensor(text_sensor::TextSensor *s) { bus_status_sensor_ = s; }
+  void set_bus_frames_per_second_sensor(sensor::Sensor *s) { bus_frames_per_second_sensor_ = s; }
+  void set_bus_idle_seconds_sensor(sensor::Sensor *s) { bus_idle_seconds_sensor_ = s; }
+  void note_bus_rx_();
+  void update_bus_status_(uint32_t now);
+  // Minutes left of the current run (0 = stopped): from the Pro's countdown (0x5E) when it
+  // started the run, counted here when the run was asked by this board.
+  void set_coh_remaining_sensor(sensor::Sensor *s) { coh_remaining_sensor_ = s; }
   // TEST ONLY: write timer 1..3 as control unit 2 (0x103–0x105 = 0x67–0x69 + 0x9C), in the
   // layout read from the D2's Pro: setpoint 0.1 degC, weekday mask (bit 1 Mon .. bit 7 Sun),
   // 0x20|hour, minute, mode (01 heat, 02 fan), 0x80 active | minutes, change counter, 00.
@@ -524,6 +538,12 @@ class EsparCanComponent : public climate::Climate,
   text_sensor::TextSensor     *hardware_version_sensor_{nullptr};
   text_sensor::TextSensor     *part_number_sensor_{nullptr};
   text_sensor::TextSensor     *fault_memory_sensor_{nullptr};
+  text_sensor::TextSensor     *bus_status_sensor_{nullptr};
+  sensor::Sensor              *bus_frames_per_second_sensor_{nullptr};
+  sensor::Sensor              *bus_idle_seconds_sensor_{nullptr};
+  uint32_t bus_last_rx_ms_{0};
+  uint32_t bus_window_rx_{0};
+  uint32_t bus_stats_ms_{0};
 
   // ── Config ────────────────────────────────────────────────────────────
   // When true, the cabin temperature sensor value is in °F and will be
@@ -716,11 +736,15 @@ class EsparCanComponent : public climate::Climate,
   uint32_t t_diag_request_{0};
   uint32_t t_diag_done_{0};
   uint32_t bus_awake_since_{0};       // heater frames resumed after a silence
+  bool     refresh_on_{false};         // refresh_once() running
+  bool     refresh_started_{false};    // its diagnostic sweep has started
+  uint32_t refresh_since_{0};
+  void     refresh_end_(const char *why);
   // ── COHABITATION state ──
   bool     coh_enabled_{false};
   bool     coh_nm_on_{false};          // NM 0x613 being sent (we ask for the bus)
   bool     coh_app_on_{false};         // 0xF0–0xF3 / 0x101 being sent (bus awake)
-  uint32_t coh_last_rx_ms_{0};         // last frame from another node
+  uint32_t coh_last_nm_ms_{0};         // last NM frame (0x600–0x67F) from another node
   uint32_t coh_last_pro_nm_ms_{0};     // last 0x60D
   uint32_t coh_need_until_{0};         // keep NM on until (command, roll call...)
   uint32_t coh_t_nm_{0}, coh_t_app_{0}, coh_t_101_{0};
@@ -734,6 +758,21 @@ class EsparCanComponent : public climate::Climate,
   uint8_t  coh_req_left_{0};
   uint32_t coh_req_t_{0};
   bool     coh_req_wait_pro_{false};   // request queued until the Pro is awake
+  uint8_t  coh_req_ctr_{0};            // change counter of the last request (0x5D / 0xF9 D1 bits 2-3), shared with the Pro
+  uint8_t  coh_req_try_{0};            // attempts made for the current request
+  uint32_t coh_req_check_at_{0};       // when to check that the Pro took it (0 = nothing pending)
+  // Run asked by this board: the unit that starts a run sends its countdown (heard from the
+  // Pro as unit 2: 0xFA = 0x5E + 0x9C, minutes left + counter, x4 every 60 s) and ends it.
+  bool     coh_run_ours_{false};
+  uint32_t coh_run_start_ms_{0};
+  uint16_t coh_run_minutes_{0};
+  uint16_t coh_run_left_{0};           // minutes left at the last countdown
+  uint8_t  coh_fa_[8]{};
+  uint8_t  coh_fa_left_{0};
+  uint8_t  coh_fa_ctr_{0};
+  int32_t  coh_remaining_pub_{-1};
+  sensor::Sensor *coh_remaining_sensor_{nullptr};
+  void coh_publish_remaining_(int32_t minutes);
   uint32_t coh_req_queued_ms_{0};
   bool     coh_settings_pending_{false};
   uint8_t  coh_settings_left_{0};

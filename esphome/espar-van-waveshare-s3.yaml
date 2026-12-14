@@ -49,6 +49,10 @@ esphome:
       # Cohabitation with the EasyStart Pro (the board = control unit 2), on by default
       - lambda: |-
           id(espar).set_coh_status_sensor(id(coh_status));
+          id(espar).set_coh_remaining_sensor(id(coh_remaining));
+          id(espar).set_bus_status_sensor(id(bus_status));
+          id(espar).set_bus_frames_per_second_sensor(id(bus_frames_per_second));
+          id(espar).set_bus_idle_seconds_sensor(id(bus_idle_seconds));
           id(espar).set_cohabitation(id(coh_wanted));
    - priority: 600
      then:
@@ -316,6 +320,9 @@ switch:
   - platform: template
     name: "Cohabitation télécommande (carte = n°2)"
     icon: mdi:remote-tv
+    # No action at boot: a template switch otherwise runs turn_off_action at start-up
+    # (default ALWAYS_OFF), which cleared coh_wanted. on_boot / interval restore it.
+    restore_mode: DISABLED
     lambda: return id(espar).get_cohabitation();
     turn_on_action:
       - lambda: |-
@@ -614,6 +621,12 @@ number:
       - lambda: id(espar).set_node_scan_hi((uint8_t) x);
 
 button:
+  # PROD: one read of everything (HA "Actualiser"): wakes the bus, reads once, lets it sleep
+  - platform: template
+    name: "Actualiser"
+    icon: mdi:refresh
+    on_press:
+      - lambda: id(espar).refresh_once();
   # PROD: set the Pro's clock to the real time (also done by itself, see interval)
   - platform: template
     name: "Mettre la télécommande à l'heure"
@@ -1127,6 +1140,10 @@ binary_sensor:
     lambda: return id(frost_active);
 
 text_sensor:
+  - platform: template
+    id: bus_status
+    name: "BUS CAN"
+    icon: mdi:bus-articulated-end
   # Cohabitation state (the board as control unit 2 next to the EasyStart Pro)
   - platform: template
     id: coh_status
@@ -1139,6 +1156,7 @@ text_sensor:
           - "Waking -> Réveil du bus…"
           - "Present -> Liée, télécommande présente"
           - "Request sent -> Demande envoyée à la télécommande"
+          - "Refused -> Demande non prise par la télécommande"
           - "No remote -> Pas de réponse de la télécommande"
           - "Mismatch -> MISMATCH sur la télécommande : valider le regroupement"
   # The EasyStart Pro's timers and clock, read from its settings frames (0x67-0x69, 0x10A)
@@ -1169,6 +1187,29 @@ text_sensor:
     name: "Controller command"
 
 sensor:
+  - platform: template
+    id: bus_frames_per_second
+    name: "CAN trames par seconde"
+    icon: mdi:speedometer
+    unit_of_measurement: "tr/s"
+    accuracy_decimals: 1
+    state_class: measurement
+  - platform: template
+    id: bus_idle_seconds
+    name: "CAN inactivité"
+    icon: mdi:sleep
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    state_class: measurement
+  # Minutes left of the current run (0 = stopped), updated every minute
+  - platform: template
+    id: coh_remaining
+    name: "Temps restant"
+    icon: mdi:timer-sand
+    unit_of_measurement: "min"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 0
   - platform: template
     id: pro_setpoint
     name: "Controller setpoint"

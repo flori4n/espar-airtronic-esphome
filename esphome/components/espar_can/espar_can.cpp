@@ -98,7 +98,8 @@ void EsparCanComponent::loop() {
     ESP_LOGI(TAG, "Wake heartbeat switched off after %lu s", (unsigned long) (WAKE_HB_MAX_MS / 1000));
   }
   const bool announcing = auto_announce_ && (int32_t) (announce_until_ - now) > 0;
-  if (!coh_enabled_ && (wake_hb_on_ || pro_check_active_ || announcing || cand_on_) && (now - t_wake_hb_last_) >= INTERVAL_HEARTBEAT_MS) {
+  if (refresh_on_ && (now - refresh_since_) > REFRESH_MAX_MS) refresh_end_("time out");
+  if (!coh_enabled_ && (wake_hb_on_ || refresh_on_ || pro_check_active_ || announcing || cand_on_) && (now - t_wake_hb_last_) >= INTERVAL_HEARTBEAT_MS) {
     send_wake_heartbeat_();
     t_wake_hb_last_ = now;
   }
@@ -183,6 +184,8 @@ void EsparCanComponent::loop() {
   handle_diagnostics_(now);
 
   // ── Heartbeat timeout: heater went offline ────────────────────────────
+  update_bus_status_(now);
+
   if (heater_connected_ && (now - heater_last_seen_) > HEARTBEAT_TIMEOUT_MS) {
     heater_connected_ = false;
     ESP_LOGW(TAG, "Heater heartbeat lost — waiting for reconnect");
@@ -374,7 +377,7 @@ void EsparCanComponent::update_climate_action_() {
     new_action = climate::CLIMATE_ACTION_OFF;
   } else if (this->mode == climate::CLIMATE_MODE_FAN_ONLY) {
     new_action = climate::CLIMATE_ACTION_FAN;
-  } else if (cmd_heating_) {
+  } else if (cmd_heating_ || coh_enabled_) {   // cohabitation: the Pro commands, same display
     // Report actual heater state so HA can show whether combustion is active.
     // In its own control pause the heater still reports D1=0x09; only FD10 shows it.
     bool pause = diag_phase_ == PHASE_CONTROL_PAUSE &&
@@ -441,6 +444,8 @@ void EsparCanComponent::handle_rx_() {
   {
     twai_message_t msg;
     while (twai_receive(&msg, 0) == ESP_OK) {
+
+      if (!msg.rtr) note_bus_rx_();
 
       ESP_LOGVV(TAG, "RX 0x%03lX [%u]: %02X %02X %02X %02X %02X %02X %02X %02X",
         (unsigned long)msg.identifier, msg.data_length_code,
@@ -844,6 +849,7 @@ void EsparCanComponent::handle_diagnostics_(uint32_t now) {
     diag_sweep_requested_ = false;
     diag_sweep_active_    = true;
     diag_sweep_pos_       = 0;
+    if (refresh_on_) refresh_started_ = true;
     t_diag_sweep_last_    = now;
   }
 
@@ -853,6 +859,7 @@ void EsparCanComponent::handle_diagnostics_(uint32_t now) {
     diag_sweep_pos_++;
   if (diag_sweep_pos_ >= DIAG_ITEM_COUNT) {
     diag_sweep_active_ = false;
+    if (refresh_on_ && refresh_started_) refresh_end_("done");
     return;
   }
   diag_send_request_(diag_sweep_pos_++);
@@ -871,6 +878,7 @@ bool EsparCanComponent::diag_may_send_(uint32_t now) const {
   // heater serves one tester at a time: our sweep right after a wake-up made the Pro
   // show "CAN communication error" (2026-12-06). So wait after a wake-up, and only
   // read when we woke the bus ourselves or the heater is running.
+  if (refresh_on_) return true;   // we woke the bus for this read: no need to wait
   if ((now - bus_awake_since_) < DIAG_WAKE_SETTLE_MS) return false;
   return wake_hb_on_ || heater_active_();
 }
@@ -1438,6 +1446,9 @@ void EsparCanComponent::set_max_run_time_minutes(float minutes) {
     ESP_LOGW(TAG, "Max run time → no limit");
   else
     ESP_LOGI(TAG, "Max run time → %.0f min", minutes);
+  // Cohabitation: a run is on → ask the Pro for the same run with the new duration
+  // (it takes the duration of a request: seen with a setpoint change, 2026-12-13).
+  if (coh_enabled_ && this->mode != climate::CLIMATE_MODE_OFF) coh_control_();
 }
 
 // The heater has no run-time limit of its own: HEAT or FAN ONLY is switched off
@@ -1931,6 +1942,23 @@ void EsparCanComponent::set_wake_node(uint8_t n) {
   }
   wake_node_ = n;
   ESP_LOGW(TAG, "Presence number now %02X (0x%03X)", n, 0x600 + n);
+}
+
+void EsparCanComponent::refresh_once() {
+  if (refresh_on_) return;
+  refresh_on_                = true;
+  refresh_started_           = false;
+  refresh_since_             = millis();
+  diag_sweep_requested_      = true;   // a full sweep, the fault memory included
+  diag_fault_read_requested_ = true;
+  diag_hours_read_           = false;
+  ESP_LOGI(TAG, "Refresh: waking the bus for one read of everything");
+}
+
+void EsparCanComponent::refresh_end_(const char *why) {
+  refresh_on_      = false;
+  refresh_started_ = false;
+  ESP_LOGI(TAG, "Refresh %s after %lu ms — the bus may sleep", why, (unsigned long) (millis() - refresh_since_));
 }
 
 void EsparCanComponent::set_wake_heartbeat(bool on) {
