@@ -1,6 +1,6 @@
 // =============================================================================
-//  Espar Airtronic S3 CAN Controller — ESPHome External Component
-//  Trooper camper project.  WeAct CAN485 V1.0  (ESP32 TWAI)
+//  Espar Airtronic CAN Controller — ESPHome External Component
+//  Trooper camper project.  WeAct CAN485 V1.0 / Waveshare ESP32-S3-RS485-CAN (ESP32 TWAI)
 // =============================================================================
 
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -1559,7 +1559,7 @@ void EsparCanComponent::publish_fault_(const std::string &msg) {
 }
 
 void EsparCanComponent::dump_config() {
-  ESP_LOGCONFIG(TAG, "Espar Airtronic S3 CAN Controller:");
+  ESP_LOGCONFIG(TAG, "Espar Airtronic CAN Controller:");
   ESP_LOGCONFIG(TAG, "  CAN TX: GPIO%d  RX: GPIO%d  500 kbps", can_tx_pin_, can_rx_pin_);
   ESP_LOGCONFIG(TAG, "  Cabin temp unit: %s", cabin_temp_fahrenheit_ ? "fahrenheit (converting °F→°C)" : "celsius (passthrough)");
   ESP_LOGCONFIG(TAG, "  Controller ID (0x60D D3-D5): %02X %02X %02X | 0x62 D8: 0x%02X",
