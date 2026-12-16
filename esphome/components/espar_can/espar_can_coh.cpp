@@ -2,7 +2,8 @@
 // COHABITATION — the board is control unit 2 next to an EasyStart Pro (unit 1)
 // =============================================================================
 // Learnt on an Airtronic D2 24 V + EasyStart Pro on 2026-12-13, frame by frame,
-// with the Pro itself playing unit 2 (see captures-d2/RESULTATS.md, private notes):
+// with the Pro itself playing unit 2. Details and the tests behind them:
+// docs/cohabitation.md.
 //
 //   unit 1 (Pro)          unit 2 (this board)
 //   0x60D  NM node 0D     0x613  NM node 13
@@ -107,17 +108,10 @@ void EsparCanComponent::coh_publish_remaining_(int32_t minutes) {
 
 void EsparCanComponent::set_cohabitation(bool on) {
   if (on == coh_enabled_) return;
-  if (on && (force_test_ || clone_test_ || node_scan_on_ || cand_on_ || did_scan_on_)) {
-    ESP_LOGW(TAG, "Cohabitation not started: a test is running");
-    return;
-  }
   coh_enabled_ = on;
-  // The Pro-emulation path stays silent: everything is sent from here.
+  // The Pro-emulation path (unit 1) stays silent: everything is sent from here.
   set_tx_standby(true);
-  twai_clear_transmit_queue();
-  control_enabled_  = false;
-  pro_check_active_ = false;
-  unit2_ids_        = false;
+  if (driver_installed_) twai_clear_transmit_queue();   // may be called before setup()
   coh_nm_on_ = coh_app_on_ = false;
   coh_req_left_ = 0;
   coh_req_wait_pro_ = false;
@@ -125,7 +119,7 @@ void EsparCanComponent::set_cohabitation(bool on) {
   coh_run_ours_ = false;
   coh_fa_left_ = 0;
   coh_need_until_ = millis();
-  auto_announce_ = false;            // no more answers as node 0E: we are node 13
+  if (!on) keep_awake_ = false;
   ESP_LOGW(TAG, "Cohabitation %s", on ? "ON — the board is control unit 2 (0x613)" : "OFF — listening only");
   coh_publish_status_(on ? "Standby" : "Off");
 }
@@ -147,7 +141,7 @@ void EsparCanComponent::coh_rx_(const twai_message_t &msg) {
     if (rollcall || powering) {
       if (!coh_rollcall_seen_) {
         coh_rollcall_seen_ = true;
-        coh_settings_pending_ = true;           // our settings, like the clone that paired
+        coh_settings_pending_ = true;           // our settings, as at the regroup that registered us
         if (coh_enabled_) ESP_LOGI(TAG, "Pro roll call (0x60D %02X %02X) — answering as unit 2", d[1], d[2]);
       }
       coh_need_until_ = now + COH_ROLLCALL_NM_MS;
@@ -166,6 +160,8 @@ void EsparCanComponent::coh_rx_(const twai_message_t &msg) {
     pro54_valid_ = true;
     pro54_ms_    = now;
     const uint16_t room = static_cast<uint16_t>(d[4] | (d[5] << 8));
+    pro_room_word_  = room;
+    pro_room_valid_ = true;
     if (coh_enabled_ && room < 0xFE00) {
       const float c = room / 10.0f - 50.0f;
       if (std::isnan(this->current_temperature) || std::fabs(this->current_temperature - c) >= 0.05f) {
@@ -217,7 +213,7 @@ void EsparCanComponent::coh_rx_(const twai_message_t &msg) {
 }
 
 // ── Our settings frames (the start-up of a Pro, on the unit-2 IDs) ────────────
-// Same values as the "unit-2 clone" test that was regrouped and obeyed on 2026-12-13.
+// The Pro's own power-up values, as sent when the node was regrouped and obeyed (2026-12-13).
 // Timers with counter 0 and the "never set" clock are ignored by the Pro (it kept its
 // own after each of these bursts).
 void EsparCanComponent::coh_send_settings_() {
@@ -352,6 +348,36 @@ void EsparCanComponent::coh_follow_pro_() {
   if (changed) this->publish_state();
 }
 
+// ── Waking the bus on request ─────────────────────────────────────────────────
+void EsparCanComponent::refresh_once() {
+  if (refresh_on_) return;
+  refresh_on_                = true;
+  refresh_started_           = false;
+  refresh_since_             = millis();
+  diag_sweep_requested_      = true;   // a full sweep, the fault memory included
+  diag_fault_read_requested_ = true;
+  diag_hours_read_           = false;
+  ESP_LOGI(TAG, "Refresh: waking the bus for one read of everything%s",
+           coh_enabled_ ? "" : " (cohabitation off: read only if the bus is awake)");
+}
+
+void EsparCanComponent::refresh_end_(const char *why) {
+  refresh_on_      = false;
+  refresh_started_ = false;
+  ESP_LOGI(TAG, "Refresh %s after %lu ms — the bus may sleep", why, (unsigned long) (millis() - refresh_since_));
+}
+
+void EsparCanComponent::set_keep_awake(bool on) {
+  if (on && !coh_enabled_) {
+    ESP_LOGW(TAG, "Keep awake refused: only in cohabitation (the node sends nothing otherwise)");
+    on = false;
+  }
+  if (on) keep_awake_since_ = millis();   // also extends a running one
+  if (on == keep_awake_) return;
+  keep_awake_ = on;
+  ESP_LOGI(TAG, "Keep the bus awake: %s", on ? "ON (2 min at most)" : "OFF");
+}
+
 // ── Loop ──────────────────────────────────────────────────────────────────────
 void EsparCanComponent::coh_loop_(uint32_t now) {
   // Network awake = another node still sends NM. When they all stop (ready to sleep),
@@ -369,8 +395,8 @@ void EsparCanComponent::coh_loop_(uint32_t now) {
     coh_publish_status_("No remote");
   }
 
-  // "Probe heartbeat" and refresh_once() (HA "Actualiser") wake the bus as unit 2, not as node 0E
-  if ((wake_hb_on_ || refresh_on_) && (int32_t) (coh_need_until_ - now) < 2000) coh_need_until_ = now + 2000;
+  // set_keep_awake() and refresh_once() (HA "Actualiser") wake the bus as unit 2
+  if ((keep_awake_ || refresh_on_) && (int32_t) (coh_need_until_ - now) < 2000) coh_need_until_ = now + 2000;
   const bool want_nm = (int32_t) (coh_need_until_ - now) > 0 || coh_req_wait_pro_ || coh_req_left_ != 0;
   coh_nm_on_ = want_nm;
   const bool app = want_nm || bus_awake;

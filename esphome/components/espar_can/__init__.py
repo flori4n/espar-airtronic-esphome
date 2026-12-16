@@ -1,6 +1,7 @@
 """
-ESPHome external component — Espar Airtronic S3 CAN bus controller.
-Trooper camper project.  WeAct CAN485 V1.0 (ESP32-D0WD-V3).
+ESPHome external component — Espar Airtronic CAN bus controller.
+Trooper camper project.  WeAct CAN485 V1.0 (ESP32-D0WD-V3); also used on a
+Waveshare ESP32-S3-RS485-CAN with an Airtronic D2 24 V and an EasyStart Pro.
 
 Exposes:
   - climate entity  (HEAT / FAN_ONLY / OFF). HEAT sends the target to the heater,
@@ -46,16 +47,16 @@ Config options (see CONFIG_SCHEMA below):
                       sensor takes over while that is unavailable or stale).
   max_run_time      — HEAT / FAN_ONLY are switched off after this time (default
                       120min; 0min = no limit). The heater has no limit of its own.
-  auto_standby      — false (default): transmit all the time (CAN standby only by
-                      hand). true: listen only while idle; on HEAT / FAN_ONLY, wake
-                      the bus and check for another controller (EasyStart Pro)
-                      first, take control only if none answers, hand over as soon as
-                      one talks, back to listening 30 s after OFF once the heater is
-                      idle. HA control must also be enabled with set_control_enabled()
-                      (off at boot, switched off by itself whenever another
-                      controller is seen). Status in control_status ("Disabled" /
-                      "Disabled - remote seen" / "Listening" / "Checking" /
-                      "In control").
+  start_in_standby  — false (default): emulate the EasyStart Pro from boot. true: boot
+                      in CAN standby, nothing is sent until set_tx_standby(false) or
+                      set_cohabitation(true). Use it whenever a Pro may be on the bus.
+  cohabitation      — optional entities of the cohabitation mode (the node is control
+                      unit 2 next to an EasyStart Pro; switched with set_cohabitation()):
+                      status ("Off" / "Standby" / "Waking" / "Present" / "Request sent" /
+                      "Refused" / "No remote" / "Mismatch") and remaining_time (min).
+                      See docs/cohabitation.md.
+  bus               — optional CAN activity entities: status ("Actif" / "Dormant"),
+                      frames_per_second, idle_time (s without a received frame).
 """
 
 import esphome.codegen as cg
@@ -81,6 +82,7 @@ from esphome.const import (
     UNIT_HERTZ,
     UNIT_HOUR,
     UNIT_LITRE,
+    UNIT_MINUTE,
     UNIT_PERCENT,
     UNIT_SECOND,
     UNIT_VOLT,
@@ -113,9 +115,14 @@ CONF_FLAG_0X20                  = "flag_0x20"
 CONF_HEATER_CONNECTED           = "heater_connected"
 CONF_FAULT_TEXT                 = "fault_text"
 CONF_DIAGNOSTICS                = "diagnostics"
-CONF_AUTO_STANDBY               = "auto_standby"
-CONF_CONTROL_STATUS             = "control_status"
+CONF_START_IN_STANDBY           = "start_in_standby"
 CONF_IN_STANDBY                 = "in_standby"
+CONF_COHABITATION               = "cohabitation"
+CONF_STATUS                     = "status"
+CONF_REMAINING_TIME             = "remaining_time"
+CONF_BUS                        = "bus"
+CONF_FRAMES_PER_SECOND          = "frames_per_second"
+CONF_IDLE_TIME                  = "idle_time"
 
 # ── Removed options ───────────────────────────────────────────────────────
 # The component no longer switches the heater on and off (#9): the heater gets the
@@ -248,6 +255,28 @@ DIAGNOSTICS_SCHEMA = cv.Schema(
     }
 )
 
+COHABITATION_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_STATUS): text_sensor.text_sensor_schema(icon="mdi:remote-tv"),
+        cv.Optional(CONF_REMAINING_TIME): sensor.sensor_schema(
+            unit_of_measurement=UNIT_MINUTE, accuracy_decimals=0, device_class=DEVICE_CLASS_DURATION,
+            state_class=STATE_CLASS_MEASUREMENT, icon="mdi:timer-sand"),
+    }
+)
+
+BUS_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_STATUS): text_sensor.text_sensor_schema(
+            icon="mdi:bus-articulated-end", entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
+        cv.Optional(CONF_FRAMES_PER_SECOND): sensor.sensor_schema(
+            unit_of_measurement="frames/s", accuracy_decimals=1, state_class=STATE_CLASS_MEASUREMENT,
+            icon="mdi:speedometer", entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
+        cv.Optional(CONF_IDLE_TIME): sensor.sensor_schema(
+            unit_of_measurement=UNIT_SECOND, accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT,
+            icon="mdi:sleep", entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
+    }
+)
+
 # ── Config schema ─────────────────────────────────────────────────────────
 # climate_schema(class) is the modern ESPHome API (replaces CLIMATE_SCHEMA).
 # It registers the ID with the correct C++ class automatically.
@@ -291,9 +320,10 @@ CONFIG_SCHEMA = (
             # keep the bus alive until the reboot, so it stores no P000307/P000440.
             # Needs an ota: block (without one it does nothing). Issue #27.
             cv.Optional(CONF_OTA_SAFE_STOP, default=True): cv.boolean,
-            # Listen while idle, check for another controller before taking control.
-            cv.Optional(CONF_AUTO_STANDBY, default=False): cv.boolean,
-            cv.Optional(CONF_CONTROL_STATUS):   text_sensor.text_sensor_schema(),
+            # Boot in CAN standby: nothing is sent until told (see the docstring).
+            cv.Optional(CONF_START_IN_STANDBY, default=False): cv.boolean,
+            cv.Optional(CONF_COHABITATION): COHABITATION_SCHEMA,
+            cv.Optional(CONF_BUS): BUS_SCHEMA,
             **{cv.Optional(k): cv.invalid(f"{k}: {_REMOVED}") for k in REMOVED_OPTIONS},
             # Optional entity outputs
             cv.Optional(CONF_HEATER_STATE):     text_sensor.text_sensor_schema(),
@@ -325,10 +355,19 @@ async def to_code(config):
     cg.add(var.set_init_0x62_byte(config[CONF_INIT_0X62_BYTE]))
     cg.add(var.set_auto_clear_idle_lock(config[CONF_AUTO_CLEAR_IDLE_LOCK]))
     cg.add(var.set_ota_safe_stop(config[CONF_OTA_SAFE_STOP]))
-    cg.add(var.set_auto_standby(config[CONF_AUTO_STANDBY]))
-    if CONF_CONTROL_STATUS in config:
-        sens = await text_sensor.new_text_sensor(config[CONF_CONTROL_STATUS])
-        cg.add(var.set_control_status_sensor(sens))
+    cg.add(var.set_start_in_standby(config[CONF_START_IN_STANDBY]))
+    coh = config.get(CONF_COHABITATION, {})
+    if CONF_STATUS in coh:
+        cg.add(var.set_coh_status_sensor(await text_sensor.new_text_sensor(coh[CONF_STATUS])))
+    if CONF_REMAINING_TIME in coh:
+        cg.add(var.set_coh_remaining_sensor(await sensor.new_sensor(coh[CONF_REMAINING_TIME])))
+    bus = config.get(CONF_BUS, {})
+    if CONF_STATUS in bus:
+        cg.add(var.set_bus_status_sensor(await text_sensor.new_text_sensor(bus[CONF_STATUS])))
+    if CONF_FRAMES_PER_SECOND in bus:
+        cg.add(var.set_bus_frames_per_second_sensor(await sensor.new_sensor(bus[CONF_FRAMES_PER_SECOND])))
+    if CONF_IDLE_TIME in bus:
+        cg.add(var.set_bus_idle_seconds_sensor(await sensor.new_sensor(bus[CONF_IDLE_TIME])))
     if config[CONF_OTA_SAFE_STOP]:
         ota.request_ota_state_listeners()  # compiled in only when an ota: block exists
 
